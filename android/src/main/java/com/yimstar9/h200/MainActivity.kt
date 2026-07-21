@@ -336,7 +336,7 @@ class MainActivity : Activity() {
         }
         clips.forEachIndexed { index, clip ->
             val button = Button(this).apply {
-                text = "${clip.localTime} · ${clip.duration}초${if (clip.downloadedOnServer) " · 서버 저장됨" else ""}"
+                text = "${clip.localTime} · ${clip.duration}초"
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setOnClickListener { prepareAndPlay(index) }
             }
@@ -393,28 +393,35 @@ class MainActivity : Activity() {
                 }
                 runOnUiThread {
                     status.text = "MP4 변환 중\n${shortFilename(stem)}\nAndroid Media3 처리 중"
-                    transcoder.transcode(
-                        videoTs,
-                        wav,
-                        directDownload.audioPayloadType,
-                        cached,
-                        onCompleted = {
-                            videoTs.delete()
-                            audioRaw.delete()
-                            audioWav.delete()
-                            activeClip = clip
-                            activeVideoFile = cached
-                            startCachedPlayback(cached)
-                            video.requestFocus()
-                            showPlayerActions()
-                        },
-                        onError = { error ->
-                            videoTs.delete()
-                            audioRaw.delete()
-                            audioWav.delete()
-                            showError(error)
-                        },
-                    )
+                    try {
+                        transcoder.transcode(
+                            videoTs,
+                            wav,
+                            directDownload.audioPayloadType,
+                            cached,
+                            onCompleted = {
+                                videoTs.delete()
+                                audioRaw.delete()
+                                audioWav.delete()
+                                activeClip = clip
+                                activeVideoFile = cached
+                                startCachedPlayback(cached)
+                                video.requestFocus()
+                                showPlayerActions()
+                            },
+                            onError = { error ->
+                                videoTs.delete()
+                                audioRaw.delete()
+                                audioWav.delete()
+                                showError(error)
+                            },
+                        )
+                    } catch (error: Exception) {
+                        videoTs.delete()
+                        audioRaw.delete()
+                        audioWav.delete()
+                        showError(error)
+                    }
                 }
             } catch (error: Exception) {
                 videoTs.delete()

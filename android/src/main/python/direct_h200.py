@@ -279,10 +279,6 @@ def _list_recordings_for_day(hub, camera, date):
                         "endTime": end_time,
                         "duration": end_time - start_time,
                         "localTime": datetime.fromtimestamp(start_time).strftime("%H:%M:%S"),
-                        "filename": "",
-                        "downloaded": False,
-                        "size": 0,
-                        "playUrl": "",
                     }
                 )
     return clips

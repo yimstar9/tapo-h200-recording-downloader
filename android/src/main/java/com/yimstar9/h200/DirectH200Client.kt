@@ -50,10 +50,6 @@ class DirectH200Client(private val context: Context) {
                         endTime = item.getLong("endTime"),
                         localTime = item.optString("localTime", "--:--:--"),
                         duration = item.optInt("duration", 0),
-                        filename = item.optString("filename", ""),
-                        downloadedOnServer = false,
-                        size = 0,
-                        playUrl = "",
                     ),
                 )
             }

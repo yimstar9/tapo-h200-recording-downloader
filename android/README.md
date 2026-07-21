@@ -10,9 +10,11 @@ Android 앱이 실행 중일 때 H200/D230에 직접 연결해 녹화 목록을 
 - H200 주소 입력 및 직접 연결 설정 저장
 - 날짜 선택과 H200 `searchVideoWithUTC` 녹화 목록 조회
 - H200 media stream에서 MPEG-TS 영상과 G.711 오디오 수신
+- MPEG-TS의 PAT/PMT에서 G.711 오디오 PID를 찾아 모든 오디오 PES 수신
 - G.711 오디오 WAV 변환과 H.264/AAC MP4 생성
 - 오디오 mux 실패 시 비디오 전용 변환 및 H.264 MPEG-TS 직접 remux fallback
 - 생성된 MP4를 앱 내부 cache에서 재생하고 MediaStore `Movies/H200`에 저장
+- 이미 받은 영상은 영상 목록에 표시하고, 같은 파일의 기기 저장 요청은 기존 파일을 재사용
 - 반응형 플레이어 영역과 전체화면 전환
 - 직접 받은 MP4를 앱 내부 cache에서 재생하고, 필요할 때 기기에 저장하는 기능
 - AndroidX Media3 ExoPlayer 기반 로컬 MP4 재생

@@ -3,6 +3,7 @@ package com.yimstar9.h200
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.res.Configuration
@@ -39,6 +40,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     companion object {
+        private const val CACHE_FORMAT_VERSION = "audio1"
         private const val H200_HOST_KEY = "h200_host"
         private const val H200_USER_KEY = "h200_user"
         private const val H200_PASSWORD_KEY = "h200_password"
@@ -416,7 +418,17 @@ class MainActivity : Activity() {
         }
         clips.forEachIndexed { index, clip ->
             val button = Button(this).apply {
-                text = "${clip.localTime} · ${clip.duration}초"
+                val cached = cachedVideoFile(clip)
+                val legacyCached = legacyCachedVideoFile(clip)
+                val downloaded = if (
+                    (cached.isFile && cached.length() > 0) ||
+                    (legacyCached.isFile && legacyCached.length() > 0)
+                ) {
+                    " · ✓ 다운로드됨"
+                } else {
+                    ""
+                }
+                text = "${clip.localTime} · ${clip.duration}초$downloaded"
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setOnClickListener { prepareAndPlay(index) }
             }
@@ -433,8 +445,8 @@ class MainActivity : Activity() {
             status.text = error.message ?: "H200 연결 설정을 입력하세요"
             return
         }
-        val stem = "h200-${clip.startTime}-${clip.endTime}"
-        val cached = File(cacheDir, "$stem.mp4")
+        val stem = clipStem(clip)
+        val cached = cachedVideoFile(clip)
         if (cached.exists() && cached.length() > 0) {
             activeClip = clip
             activeVideoFile = cached
@@ -491,6 +503,7 @@ class MainActivity : Activity() {
                                 audioWav.delete()
                                 activeClip = clip
                                 activeVideoFile = cached
+                                renderClips()
                                 startCachedPlayback(cached)
                                 video.requestFocus()
                                 showPlayerActions()
@@ -667,6 +680,12 @@ class MainActivity : Activity() {
             )
         }
         if (Build.VERSION.SDK_INT >= 29) {
+            findSavedVideo(safeName)?.let { existingUri ->
+                runOnUiThread {
+                    status.text = "이미 기기에 저장됨\n$safeName"
+                }
+                return existingUri
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, safeName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -689,9 +708,45 @@ class MainActivity : Activity() {
             }
         }
         val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), safeName)
+        if (file.isFile && file.length() == videoFile.length()) {
+            return Uri.fromFile(file)
+        }
         videoFile.copyTo(file, overwrite = true)
         return Uri.fromFile(file)
     }
+
+    private fun findSavedVideo(displayName: String): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(MediaStore.Video.Media._ID)
+        val selection = "${MediaStore.Video.Media.DISPLAY_NAME} = ?" +
+            " AND ${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?" +
+            " AND ${MediaStore.Video.Media.IS_PENDING} = 0"
+        contentResolver.query(
+            collection,
+            projection,
+            selection,
+            arrayOf(displayName, "Movies/H200%"),
+            "${MediaStore.Video.Media.DATE_ADDED} DESC",
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                return ContentUris.withAppendedId(
+                    collection,
+                    cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)),
+                )
+            }
+        }
+        return null
+    }
+
+    private fun clipStem(clip: Clip): String =
+        "h200-$CACHE_FORMAT_VERSION-${clip.startTime}-${clip.endTime}"
+
+    private fun cachedVideoFile(clip: Clip): File =
+        File(cacheDir, "${clipStem(clip)}.mp4")
+
+    private fun legacyCachedVideoFile(clip: Clip): File =
+        File(cacheDir, "h200-${clip.startTime}-${clip.endTime}.mp4")
 
     private fun hasSavedH200Settings(): Boolean =
         getPreferences(Context.MODE_PRIVATE)

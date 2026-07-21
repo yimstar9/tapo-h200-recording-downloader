@@ -101,6 +101,166 @@ class _MpegTsDurationTracker:
         )
 
 
+class _MpegTsAudioExtractor:
+    """Extract every H200 G.711 PES payload from an MPEG-TS stream."""
+
+    AUDIO_STREAM_TYPES = {0x90: 8, 0x91: 0}  # H200 PCMA / PCMU
+
+    def __init__(self):
+        self.pending = b""
+        self.pmt_pid = None
+        self.psi_buffers = {}
+        self.audio_streams = {}
+        self.audio_pes = {}
+
+    def consume(self, data):
+        if not data:
+            return b"", None
+        self.pending += bytes(data)
+        audio = bytearray()
+        audio_payload_type = None
+        offset = 0
+        while len(self.pending) - offset >= 188:
+            if self.pending[offset] != 0x47:
+                next_sync = self.pending.find(b"\x47", offset + 1)
+                if next_sync < 0:
+                    remainder = self.pending[offset:]
+                    self.pending = remainder[-187:]
+                    return bytes(audio), audio_payload_type
+                offset = next_sync
+                continue
+
+            packet = self.pending[offset : offset + 188]
+            offset += 188
+            payload, payload_unit_start, pid = self._payload(packet)
+            if not payload:
+                continue
+
+            if pid == 0:
+                self._consume_psi(pid, payload, payload_unit_start)
+                continue
+            if self.pmt_pid is not None and pid == self.pmt_pid:
+                self._consume_psi(pid, payload, payload_unit_start)
+                continue
+            if pid not in self.audio_streams:
+                continue
+
+            extracted, payload_type = self._consume_audio_pes(
+                pid,
+                payload,
+                payload_unit_start,
+            )
+            if extracted:
+                audio.extend(extracted)
+            if payload_type is not None:
+                audio_payload_type = payload_type
+
+        self.pending = self.pending[offset:]
+        return bytes(audio), audio_payload_type
+
+    @staticmethod
+    def _payload(packet):
+        if len(packet) != 188:
+            return b"", False, None
+        pid = ((packet[1] & 0x1F) << 8) | packet[2]
+        adaptation_control = (packet[3] >> 4) & 0x03
+        if adaptation_control not in (1, 3):
+            return b"", bool(packet[1] & 0x40), pid
+        payload_offset = 4
+        if adaptation_control == 3:
+            payload_offset += 1 + packet[4]
+        if payload_offset >= 188:
+            return b"", bool(packet[1] & 0x40), pid
+        return packet[payload_offset:], bool(packet[1] & 0x40), pid
+
+    def _consume_psi(self, pid, payload, payload_unit_start):
+        buffer = self.psi_buffers.get(pid, b"")
+        if payload_unit_start:
+            pointer = payload[0]
+            if pointer + 1 > len(payload):
+                self.psi_buffers[pid] = b""
+                return
+            if buffer and pointer:
+                buffer += payload[1 : 1 + pointer]
+                self._parse_sections(pid, buffer)
+            buffer = payload[1 + pointer :]
+        else:
+            buffer += payload
+        self.psi_buffers[pid] = self._parse_sections(pid, buffer)
+
+    def _parse_sections(self, pid, buffer):
+        while len(buffer) >= 3:
+            if buffer[0] == 0xFF:
+                return b""
+            section_length = ((buffer[1] & 0x0F) << 8) | buffer[2]
+            total_length = 3 + section_length
+            if len(buffer) < total_length:
+                return buffer
+            self._parse_section(pid, buffer[:total_length])
+            buffer = buffer[total_length:]
+        return buffer
+
+    def _parse_section(self, pid, section):
+        table_id = section[0]
+        if table_id == 0x00:
+            for offset in range(8, len(section) - 4, 4):
+                program_number = (section[offset] << 8) | section[offset + 1]
+                program_pid = ((section[offset + 2] & 0x1F) << 8) | section[offset + 3]
+                if program_number:
+                    self.pmt_pid = program_pid
+                    break
+            return
+
+        if table_id != 0x02 or pid != self.pmt_pid or len(section) < 12:
+            return
+        program_info_length = ((section[10] & 0x0F) << 8) | section[11]
+        offset = 12 + program_info_length
+        end = len(section) - 4
+        while offset + 5 <= end:
+            stream_type = section[offset]
+            elementary_pid = ((section[offset + 1] & 0x1F) << 8) | section[offset + 2]
+            descriptor_length = ((section[offset + 3] & 0x0F) << 8) | section[offset + 4]
+            if stream_type in self.AUDIO_STREAM_TYPES:
+                self.audio_streams[elementary_pid] = self.AUDIO_STREAM_TYPES[stream_type]
+            offset += 5 + descriptor_length
+
+    def _consume_audio_pes(self, pid, payload, payload_unit_start):
+        if payload_unit_start:
+            if len(payload) < 9 or payload[:3] != b"\x00\x00\x01":
+                self.audio_pes.pop(pid, None)
+                return b"", None
+            packet_length = (payload[4] << 8) | payload[5]
+            header_length = payload[8]
+            payload_offset = 9 + header_length
+            if payload_offset > len(payload):
+                self.audio_pes.pop(pid, None)
+                return b"", None
+            remaining = None if packet_length == 0 else max(
+                0,
+                packet_length - 3 - header_length,
+            )
+            state = {
+                "remaining": remaining,
+                "payloadType": self.audio_streams[pid],
+            }
+            self.audio_pes[pid] = state
+            payload = payload[payload_offset:]
+        else:
+            state = self.audio_pes.get(pid)
+            if state is None:
+                return b"", None
+
+        state = self.audio_pes.get(pid)
+        if state is None:
+            return b"", None
+        if state["remaining"] is not None:
+            payload = payload[: state["remaining"]]
+            state["remaining"] -= len(payload)
+            if state["remaining"] <= 0:
+                self.audio_pes.pop(pid, None)
+        return payload, state["payloadType"]
+
+
 class _PlainMediaCrypto:
     def decrypt(self, data):
         return data
@@ -422,7 +582,8 @@ def _audio_sample_rate(camera):
         config = camera.getAudioConfig()
         value = config.get("audio_config", {}).get("microphone", {}).get("sampling_rate")
         if value is not None:
-            return int(value) * 1000
+            value = int(value)
+            return value if value >= 1000 else value * 1000
     except Exception:
         pass
     return None
@@ -449,6 +610,7 @@ async def _download_ts_once(
     audio_bytes = 0
     finished = False
     duration_tracker = _MpegTsDurationTracker(end_time - start_time)
+    audio_extractor = _MpegTsAudioExtractor()
     max_video_bytes = max(
         MINIMUM_MAX_VIDEO_BYTES,
         int(max(1, end_time - start_time) * MAX_BYTES_PER_SECOND),
@@ -483,10 +645,22 @@ async def _download_ts_once(
                         )
                         video_output.write(safe_video)
                         video_bytes += len(safe_video)
-                        if response.audioPayload and not duration_finished:
+                        extracted_audio, extracted_type = audio_extractor.consume(
+                            safe_video,
+                        )
+                        if extracted_audio:
+                            audio_output.write(extracted_audio)
+                            audio_bytes += len(extracted_audio)
+                        elif response.audioPayload and not duration_finished:
+                            # Keep compatibility with firmware whose PMT is not
+                            # included in the first media response.
                             audio_output.write(response.audioPayload)
                             audio_bytes += len(response.audioPayload)
-                        if response.audioPayloadType is not None:
+                        if extracted_type is not None:
+                            audio_payload_type = int(extracted_type)
+                            if sample_rate is None:
+                                sample_rate = 16000 if audio_payload_type == 0 else 8000
+                        elif response.audioPayloadType is not None:
                             audio_payload_type = int(response.audioPayloadType)
                             if sample_rate is None:
                                 sample_rate = 16000 if audio_payload_type == 0 else 8000

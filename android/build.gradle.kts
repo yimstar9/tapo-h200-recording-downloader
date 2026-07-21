@@ -20,8 +20,8 @@ android {
         applicationId = "com.yimstar9.h200"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2-mux-fallback"
+        versionCode = 4
+        versionName = "1.3-audio-idempotent"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -192,7 +192,13 @@ private object H200NetworkScanner {
             ?: error("현재 네트워크 주소를 확인할 수 없습니다")
         val localAddresses = properties.linkAddresses
             .mapNotNull { it.toIpv4Host() }
-        val candidates = localAddresses
+        val gatewayAddresses = properties.routes
+            .mapNotNull { route ->
+                val gateway = route.gateway as? Inet4Address ?: return@mapNotNull null
+                val host = gateway.hostAddress ?: return@mapNotNull null
+                if (host == "0.0.0.0") null else Ipv4Host(host, 24)
+            }
+        val candidates = (localAddresses + gatewayAddresses)
             .flatMap { it.scanCandidates() }
             .distinct()
             .sorted()
@@ -240,12 +246,19 @@ private object H200NetworkScanner {
             if (bytes.size != 4 || bytes.any { it !in 0L..255L }) return emptyList()
             val ip = bytes.fold(0L) { result, byte -> (result shl 8) or byte }
             val scanPrefix = prefixLength.coerceAtLeast(24).coerceAtMost(30)
-            val hostBits = 32 - scanPrefix
-            val network = ip and (0xffffffffL shl hostBits)
-            val broadcast = network + (1L shl hostBits) - 1
-            return (network + 1 until broadcast)
-                .map(::formatIpv4)
-                .filter { it != address }
+            val ranges = mutableSetOf(ip and (0xffffffffL shl (32 - scanPrefix)))
+            if (prefixLength < 24) {
+                val networkBits = prefixLength.coerceIn(1, 30)
+                ranges += ip and (0xffffffffL shl (32 - networkBits))
+            }
+            return ranges.flatMap { network ->
+                val hostBits = 32 - scanPrefix
+                val scanNetwork = network and (0xffffffffL shl hostBits)
+                val broadcast = scanNetwork + (1L shl hostBits) - 1
+                (scanNetwork + 1 until broadcast)
+                    .map(::formatIpv4)
+                    .filter { it != address }
+            }.distinct()
         }
 
         private fun formatIpv4(value: Long): String = listOf(

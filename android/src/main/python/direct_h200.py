@@ -456,20 +456,28 @@ async def _download_ts(camera, start_time, end_time, video_path, audio_path):
 
 
 def _run_async(function, *args):
-    """Run an async download without nesting an event loop in the caller."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(function(*args))
-
+    """Run an async operation on a thread that owns its event loop."""
     result = []
     errors = []
 
     def runner():
+        loop = asyncio.new_event_loop()
+        coroutine = None
         try:
-            result.append(asyncio.run(function(*args)))
+            asyncio.set_event_loop(loop)
+            coroutine = function(*args)
+            result.append(loop.run_until_complete(coroutine))
         except BaseException as error:
             errors.append(error)
+        finally:
+            if coroutine is not None and getattr(coroutine, "cr_frame", None) is not None:
+                coroutine.close()
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except BaseException:
+                pass
+            asyncio.set_event_loop(None)
+            loop.close()
 
     thread = threading.Thread(target=runner, name="h200-media-loop")
     thread.start()
@@ -477,6 +485,39 @@ def _run_async(function, *args):
     if errors:
         raise errors[0]
     return result[0]
+
+
+async def _download_clip_async(
+    host,
+    user,
+    password,
+    cloud_password,
+    device_id,
+    start_time,
+    end_time,
+    video_path,
+    audio_path,
+):
+    """Create H200 clients inside the worker loop before opening media IO."""
+    hub = Tapo(host, user, password, cloud_password)
+    cameras = _paired_cameras(hub)
+    if not cameras:
+        raise RuntimeError("H200에서 연결된 카메라를 찾지 못했습니다.")
+    camera = _pick_camera(cameras, device_id)
+    camera_client = Tapo(
+        host,
+        user,
+        password,
+        cloud_password,
+        childID=camera["device_id"],
+    )
+    return await _download_ts(
+        camera_client,
+        int(start_time),
+        int(end_time),
+        video_path,
+        audio_path,
+    )
 
 
 def download_clip(
@@ -490,23 +531,15 @@ def download_clip(
     video_path,
     audio_path,
 ):
-    hub = Tapo(host, user, password, cloud_password)
-    cameras = _paired_cameras(hub)
-    if not cameras:
-        raise RuntimeError("H200에서 연결된 카메라를 찾지 못했습니다.")
-    camera = _pick_camera(cameras, device_id)
-    camera_client = Tapo(
+    result = _run_async(
+        _download_clip_async,
         host,
         user,
         password,
         cloud_password,
-        childID=camera["device_id"],
-    )
-    result = _run_async(
-        _download_ts,
-        camera_client,
-        int(start_time),
-        int(end_time),
+        device_id,
+        start_time,
+        end_time,
         video_path,
         audio_path,
     )

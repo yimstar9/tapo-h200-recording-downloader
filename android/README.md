@@ -11,6 +11,7 @@ Android 앱이 실행 중일 때 H200/D230에 직접 연결해 녹화 목록을 
 - 날짜 선택과 H200 `searchVideoWithUTC` 녹화 목록 조회
 - H200 media stream에서 MPEG-TS 영상과 G.711 오디오 수신
 - G.711 오디오 WAV 변환과 H.264/AAC MP4 생성
+- 오디오 mux 실패 시 비디오 전용 변환 및 H.264 MPEG-TS 직접 remux fallback
 - 생성된 MP4를 앱 내부 cache에서 재생하고 MediaStore `Movies/H200`에 저장
 - 반응형 플레이어 영역과 전체화면 전환
 - 직접 받은 MP4를 앱 내부 cache에서 재생하고, 필요할 때 기기에 저장하는 기능
@@ -204,7 +205,7 @@ adb logcat -s H200
 | 날짜 조회 | `searchDateWithVideo` | 녹화가 존재하는 날짜 확인 |
 | 영상 목록 | `searchVideoWithUTC` | 시작 시각·종료 시각·재생 길이 반환 |
 | 녹화 수신 | H200 media stream port 8800 | window size 100으로 MPEG-TS 영상과 G.711 오디오를 앱 내부 cache에 임시 저장 |
-| MP4 변환 | Android Media3 Transformer | H.264 영상과 WAV 변환 오디오를 MP4로 생성 |
+| MP4 변환 | Android Media3 Transformer + Android MediaMuxer fallback | H.264 영상과 WAV 변환 오디오를 MP4로 생성하고, 오디오 mux 실패 시 영상만 보존 |
 
 직접 다운로드와 MP4 변환 코드는 추가했지만, 실제 H200/D230 장비와 Android 기기에서의 코덱·네트워크 동작은 아직 확인하지 못했습니다.
 

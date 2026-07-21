@@ -36,22 +36,24 @@ class _MpegTsDurationTracker:
         self.latest_pts = None
         self.pending = b""
 
-    def feed(self, data):
+    def consume(self, data):
+        """Return complete packets before the duration boundary and its status."""
         if not data:
-            return False
+            return b"", False
         self.pending += bytes(data)
+        complete = bytearray()
         offset = 0
         while len(self.pending) - offset >= 188:
             if self.pending[offset] != 0x47:
                 next_sync = self.pending.find(b"\x47", offset + 1)
                 if next_sync < 0:
-                    self.pending = self.pending[-187:]
-                    return False
+                    remainder = self.pending[offset:]
+                    self.pending = remainder[-187:]
+                    return bytes(complete), False
                 offset = next_sync
                 continue
 
             packet = self.pending[offset : offset + 188]
-            offset += 188
             pts = self._video_pts(packet)
             if pts is not None:
                 if self.first_pts is None:
@@ -60,10 +62,17 @@ class _MpegTsDurationTracker:
                 elapsed = (pts - self.first_pts) & ((1 << 33) - 1)
                 if elapsed >= self.target_ticks:
                     self.pending = self.pending[offset:]
-                    return True
+                    return bytes(complete), True
+            complete.extend(packet)
+            offset += 188
 
         self.pending = self.pending[offset:]
-        return False
+        return bytes(complete), False
+
+    def feed(self, data):
+        """Compatibility helper for callers which only need the stop status."""
+        _complete, finished = self.consume(data)
+        return finished
 
     @staticmethod
     def _video_pts(packet):
@@ -469,9 +478,12 @@ async def _download_ts_once(
                 async for response in stream:
 
                     if response.mimetype == "video/mp2t":
-                        video_output.write(response.plaintext)
-                        video_bytes += len(response.plaintext)
-                        if response.audioPayload:
+                        safe_video, duration_finished = duration_tracker.consume(
+                            response.plaintext,
+                        )
+                        video_output.write(safe_video)
+                        video_bytes += len(safe_video)
+                        if response.audioPayload and not duration_finished:
                             audio_output.write(response.audioPayload)
                             audio_bytes += len(response.audioPayload)
                         if response.audioPayloadType is not None:
@@ -479,7 +491,7 @@ async def _download_ts_once(
                             if sample_rate is None:
                                 sample_rate = 16000 if audio_payload_type == 0 else 8000
                         if (
-                            duration_tracker.feed(response.plaintext)
+                            duration_finished
                             or video_bytes >= max_video_bytes
                         ):
                             finished = True

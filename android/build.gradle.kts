@@ -20,8 +20,8 @@ android {
         applicationId = "com.yimstar9.h200"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1-direct"
+        versionCode = 3
+        versionName = "1.2-mux-fallback"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

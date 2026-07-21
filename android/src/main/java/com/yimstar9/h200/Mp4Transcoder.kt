@@ -1,5 +1,9 @@
 package com.yimstar9.h200
 
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaMuxer
+import android.util.Log
 import android.content.Context
 import android.net.Uri
 import androidx.media3.common.MediaItem
@@ -12,6 +16,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 
 class Mp4Transcoder(private val context: Context) {
     fun transcode(
@@ -24,44 +29,125 @@ class Mp4Transcoder(private val context: Context) {
     ) {
         output.delete()
         val hasAudio = audioInput != null && audioPayloadType != null && audioInput.length() > 0
-        val transformerBuilder = Transformer.Builder(context)
-            .setVideoMimeType(MimeTypes.VIDEO_H264)
-        if (hasAudio) {
-            transformerBuilder.setAudioMimeType(MimeTypes.AUDIO_AAC)
-        }
-        val transformer = transformerBuilder.addListener(object : Transformer.Listener {
-                override fun onCompleted(
-                    composition: Composition,
-                    exportResult: ExportResult,
-                ) {
-                    onCompleted()
-                }
-
-                override fun onError(
-                    composition: Composition,
-                    exportResult: ExportResult,
-                    exportException: ExportException,
-                ) {
-                    output.delete()
-                    onError(exportException)
-                }
-            })
-            .build()
         val videoItem = EditedMediaItem.Builder(
             MediaItem.fromUri(Uri.fromFile(videoInput)),
         ).setRemoveAudio(true).build()
-        if (hasAudio) {
-            checkNotNull(audioInput)
-            val audioItem = EditedMediaItem.Builder(
-                MediaItem.fromUri(Uri.fromFile(audioInput)),
-            ).setRemoveVideo(true).build()
-            val composition = Composition.Builder(
-                EditedMediaItemSequence.withVideoFrom(listOf(videoItem)),
-                EditedMediaItemSequence.withAudioFrom(listOf(audioItem)),
-            ).build()
-            transformer.start(composition, output.absolutePath)
-        } else {
-            transformer.start(videoItem, output.absolutePath)
+
+        fun startTransformer(withAudio: Boolean) {
+            output.delete()
+            val transformerBuilder = Transformer.Builder(context)
+                .setVideoMimeType(MimeTypes.VIDEO_H264)
+            if (withAudio) {
+                transformerBuilder.setAudioMimeType(MimeTypes.AUDIO_AAC)
+            }
+            val transformer = transformerBuilder.addListener(object : Transformer.Listener {
+                    override fun onCompleted(
+                        composition: Composition,
+                        exportResult: ExportResult,
+                    ) {
+                        onCompleted()
+                    }
+
+                    override fun onError(
+                        composition: Composition,
+                        exportResult: ExportResult,
+                        exportException: ExportException,
+                    ) {
+                        output.delete()
+                        if (withAudio) {
+                            Log.w(
+                                "H200",
+                                "Audio MP4 composition failed; retrying video-only",
+                                exportException,
+                            )
+                            startTransformer(withAudio = false)
+                        } else {
+                            try {
+                                remuxVideoOnly(videoInput, output)
+                                onCompleted()
+                            } catch (remuxError: Exception) {
+                                Log.e("H200", "Video-only MP4 remux failed", remuxError)
+                                output.delete()
+                                onError(exportException)
+                            }
+                        }
+                    }
+                })
+                .build()
+
+            if (withAudio) {
+                checkNotNull(audioInput)
+                val audioItem = EditedMediaItem.Builder(
+                    MediaItem.fromUri(Uri.fromFile(audioInput)),
+                ).setRemoveVideo(true).build()
+                val composition = Composition.Builder(
+                    EditedMediaItemSequence.withVideoFrom(listOf(videoItem)),
+                    EditedMediaItemSequence.withAudioFrom(listOf(audioItem)),
+                ).build()
+                transformer.start(composition, output.absolutePath)
+            } else {
+                transformer.start(videoItem, output.absolutePath)
+            }
+        }
+
+        startTransformer(withAudio = hasAudio)
+    }
+
+    /**
+     * Last-resort path for H200 streams which Media3 Transformer cannot encode.
+     * The H200 video track is already H.264, so Android can copy it into MP4
+     * without involving the audio encoder or a second video encoder.
+     */
+    private fun remuxVideoOnly(input: File, output: File) {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        try {
+            extractor.setDataSource(input.absolutePath)
+            val videoTrack = (0 until extractor.trackCount).firstOrNull { index ->
+                extractor.getTrackFormat(index)
+                    .getString(android.media.MediaFormat.KEY_MIME)
+                    ?.startsWith("video/") == true
+            } ?: error("H200 MPEG-TS에 비디오 트랙이 없습니다")
+
+            muxer = MediaMuxer(
+                output.absolutePath,
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+            )
+            val outputTrack = muxer.addTrack(extractor.getTrackFormat(videoTrack))
+            muxer.start()
+            muxerStarted = true
+            extractor.selectTrack(videoTrack)
+
+            val buffer = ByteBuffer.allocateDirect(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            var samples = 0
+            while (true) {
+                buffer.clear()
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                bufferInfo.set(
+                    0,
+                    sampleSize,
+                    extractor.sampleTime.coerceAtLeast(0L),
+                    extractor.sampleFlags,
+                )
+                muxer.writeSampleData(outputTrack, buffer, bufferInfo)
+                samples += 1
+                extractor.advance()
+            }
+            check(samples > 0) { "H200 MPEG-TS에 샘플이 없습니다" }
+        } finally {
+            extractor.release()
+            if (muxerStarted) {
+                try {
+                    muxer?.stop()
+                } finally {
+                    muxer?.release()
+                }
+            } else {
+                muxer?.release()
+            }
         }
     }
 

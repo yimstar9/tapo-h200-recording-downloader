@@ -309,7 +309,7 @@ def _audio_sample_rate(camera):
     return 8000
 
 
-async def _download_ts(camera, start_time, end_time, video_path, audio_path):
+async def _download_ts_once(camera, start_time, end_time, video_path, audio_path):
     video_file = Path(video_path)
     audio_file = Path(audio_path)
     video_file.parent.mkdir(parents=True, exist_ok=True)
@@ -321,6 +321,7 @@ async def _download_ts(camera, start_time, end_time, video_path, audio_path):
     audio_payload_type = None
     video_bytes = 0
     audio_bytes = 0
+    finished = False
     camera.getUserID()
     media_session = camera.getMediaSession(StreamType.Download)
     media_session.set_window_size(50)
@@ -371,9 +372,35 @@ async def _download_ts(camera, start_time, end_time, video_path, audio_path):
                         and params.get("event_type") == "stream_status"
                         and params.get("status") == "finished"
                     ):
+                        finished = True
                         break
 
-    if video_bytes == 0:
+    return {
+        "videoBytes": video_bytes,
+        "audioBytes": audio_bytes,
+        "audioPayloadType": audio_payload_type,
+        "audioSampleRate": sample_rate,
+        "finished": finished,
+    }
+
+
+async def _download_ts(camera, start_time, end_time, video_path, audio_path):
+    video_file = Path(video_path)
+    audio_file = Path(audio_path)
+    result = None
+    for attempt in range(2):
+        result = await _download_ts_once(
+            camera,
+            start_time,
+            end_time,
+            video_path,
+            audio_path,
+        )
+        if result["finished"] or attempt == 1:
+            break
+        await asyncio.sleep(0.5)
+
+    if result is None or result["videoBytes"] == 0:
         video_file.unlink(missing_ok=True)
         audio_file.unlink(missing_ok=True)
         raise RuntimeError("H200에서 영상 스트림을 받지 못했습니다.")
@@ -381,10 +408,10 @@ async def _download_ts(camera, start_time, end_time, video_path, audio_path):
     return {
         "videoPath": str(video_file),
         "audioPath": str(audio_file),
-        "videoBytes": video_bytes,
-        "audioBytes": audio_bytes,
-        "audioPayloadType": audio_payload_type,
-        "audioSampleRate": sample_rate,
+        "videoBytes": result["videoBytes"],
+        "audioBytes": result["audioBytes"],
+        "audioPayloadType": result["audioPayloadType"],
+        "audioSampleRate": result["audioSampleRate"],
     }
 
 

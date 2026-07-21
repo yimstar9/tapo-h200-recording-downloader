@@ -73,6 +73,8 @@ class MainActivity : Activity() {
     private var mediaPlayer: ExoPlayer? = null
     private var busy = false
     private var fullscreen = false
+    private var directDownloadFile: File? = null
+    private var directDownloadName = "recording.ts"
     private val hidePlayerActions = Runnable {
         if (::playerActions.isInitialized) playerActions.visibility = View.GONE
     }
@@ -92,6 +94,19 @@ class MainActivity : Activity() {
                 timeline.progress = player.currentPosition.coerceIn(0, max.toLong()).toInt()
             }
             timeline.postDelayed(this, 500)
+        }
+    }
+    private val updateDirectDownloadStatus = object : Runnable {
+        override fun run() {
+            val file = directDownloadFile
+            if (file == null || !busy) return
+            status.text = formatDownloadStatus(
+                "H200 영상 수신 중",
+                directDownloadName,
+                file.length(),
+                0,
+            )
+            root.postDelayed(this, 500)
         }
     }
 
@@ -367,6 +382,10 @@ class MainActivity : Activity() {
         val videoTs = File(cacheDir, "$stem.ts")
         val audioRaw = File(cacheDir, "$stem.audio")
         val audioWav = File(cacheDir, "$stem.wav")
+        directDownloadFile = videoTs
+        directDownloadName = "$stem.ts"
+        root.removeCallbacks(updateDirectDownloadStatus)
+        root.post(updateDirectDownloadStatus)
         setBusy(true, "H200 영상 다운로드 중\n${shortFilename(stem)}\n변환 준비 중")
         executor.execute {
             try {
@@ -392,6 +411,8 @@ class MainActivity : Activity() {
                     null
                 }
                 runOnUiThread {
+                    directDownloadFile = null
+                    root.removeCallbacks(updateDirectDownloadStatus)
                     status.text = "MP4 변환 중\n${shortFilename(stem)}\nAndroid Media3 처리 중"
                     try {
                         transcoder.transcode(
@@ -424,6 +445,10 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (error: Exception) {
+                runOnUiThread {
+                    directDownloadFile = null
+                    root.removeCallbacks(updateDirectDownloadStatus)
+                }
                 videoTs.delete()
                 audioRaw.delete()
                 audioWav.delete()
@@ -742,6 +767,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        directDownloadFile = null
+        root.removeCallbacks(updateDirectDownloadStatus)
         releasePlayer()
         executor.shutdownNow()
         super.onDestroy()

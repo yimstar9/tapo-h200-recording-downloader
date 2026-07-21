@@ -23,8 +23,12 @@ MEDIA_WINDOW_SIZE = 100
 FILE_BUFFER_SIZE = 1024 * 1024
 PTS_CLOCK = 90_000
 PTS_GRACE_SECONDS = 1.0
-MAX_BYTES_PER_SECOND = 2 * 1024 * 1024
-MINIMUM_MAX_VIDEO_BYTES = 8 * 1024 * 1024
+# Observed H200 recordings are roughly 130-160 KiB/s.  This is deliberately
+# generous, but still prevents a missing PTS/end notification from producing a
+# practically unbounded file.
+MAX_BYTES_PER_SECOND = 512 * 1024
+MINIMUM_MAX_VIDEO_BYTES = 2 * 1024 * 1024
+MINIMUM_STREAM_SECONDS = 30
 
 
 class _MpegTsDurationTracker:
@@ -609,11 +613,16 @@ async def _download_ts_once(
     video_bytes = 0
     audio_bytes = 0
     finished = False
-    duration_tracker = _MpegTsDurationTracker(end_time - start_time)
+    target_seconds = max(1, int(end_time) - int(start_time))
+    duration_tracker = _MpegTsDurationTracker(target_seconds)
     audio_extractor = _MpegTsAudioExtractor()
     max_video_bytes = max(
         MINIMUM_MAX_VIDEO_BYTES,
-        int(max(1, end_time - start_time) * MAX_BYTES_PER_SECOND),
+        int(target_seconds * MAX_BYTES_PER_SECOND),
+    )
+    stream_deadline = (
+        asyncio.get_running_loop().time()
+        + max(MINIMUM_STREAM_SECONDS, target_seconds * 3 + 10)
     )
     async with media_session:
         payload = {
@@ -638,11 +647,21 @@ async def _download_ts_once(
         ):
             try:
                 async for response in stream:
+                    if asyncio.get_running_loop().time() >= stream_deadline:
+                        finished = True
+                        break
 
                     if response.mimetype == "video/mp2t":
                         safe_video, duration_finished = duration_tracker.consume(
                             response.plaintext,
                         )
+                        remaining = max_video_bytes - video_bytes
+                        if len(safe_video) > remaining:
+                            # Keep only complete TS packets.  Do not write an
+                            # entire oversized response before checking the cap.
+                            safe_video = safe_video[:remaining]
+                            safe_video = safe_video[: len(safe_video) - (len(safe_video) % 188)]
+                            duration_finished = True
                         video_output.write(safe_video)
                         video_bytes += len(safe_video)
                         extracted_audio, extracted_type = audio_extractor.consume(

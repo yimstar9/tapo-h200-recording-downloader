@@ -10,10 +10,11 @@ android {
 
     dependencies {
         val media3Version = "1.9.4"
-        implementation("androidx.media3:media3-common:$media3Version")
-        implementation("androidx.media3:media3-exoplayer:$media3Version")
-        implementation("androidx.media3:media3-ui:$media3Version")
-    }
+    implementation("androidx.media3:media3-common:$media3Version")
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-ui:$media3Version")
+    implementation("androidx.media3:media3-transformer:$media3Version")
+}
 
     defaultConfig {
         applicationId = "com.yimstar9.h200"

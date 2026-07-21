@@ -4,6 +4,7 @@ import android.content.Context
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
+import java.io.File
 
 data class H200Settings(
     val host: String,
@@ -11,6 +12,15 @@ data class H200Settings(
     val password: String,
     val cloudPassword: String,
     val deviceId: String = "",
+)
+
+data class DirectDownload(
+    val videoFile: File,
+    val audioFile: File,
+    val videoBytes: Long,
+    val audioBytes: Long,
+    val audioPayloadType: Int?,
+    val audioSampleRate: Int,
 )
 
 class DirectH200Client(private val context: Context) {
@@ -48,5 +58,44 @@ class DirectH200Client(private val context: Context) {
                 )
             }
         }
+    }
+
+    fun download(
+        settings: H200Settings,
+        clip: Clip,
+        videoFile: File,
+        audioFile: File,
+    ): DirectDownload {
+        if (!Python.isStarted()) {
+            Python.start(AndroidPlatform(context))
+        }
+        val result = Python.getInstance()
+            .getModule("direct_h200")
+            .callAttr(
+                "download_clip",
+                settings.host,
+                settings.user,
+                settings.password,
+                settings.cloudPassword,
+                settings.deviceId,
+                clip.startTime,
+                clip.endTime,
+                videoFile.absolutePath,
+                audioFile.absolutePath,
+            )
+            .toString()
+        val item = org.json.JSONObject(result)
+        return DirectDownload(
+            videoFile = videoFile,
+            audioFile = audioFile,
+            videoBytes = item.optLong("videoBytes", videoFile.length()),
+            audioBytes = item.optLong("audioBytes", audioFile.length()),
+            audioPayloadType = if (item.isNull("audioPayloadType")) {
+                null
+            } else {
+                item.optInt("audioPayloadType")
+            },
+            audioSampleRate = item.optInt("audioSampleRate", 8_000),
+        )
     }
 }

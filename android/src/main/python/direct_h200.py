@@ -1,8 +1,173 @@
+import asyncio
+import hashlib
 import json
 import uuid
+import warnings
 from datetime import datetime
+from pathlib import Path
 
 from pytapo import Tapo
+from pytapo.const import CONNECTION_TIMEOUT
+from pytapo.media_stream._utils import (
+    generate_nonce,
+    parse_http_headers,
+    parse_http_response,
+)
+from pytapo.media_stream.crypto import AESHelper
+from pytapo.media_stream.error import HttpStatusCodeException, KeyExchangeMissingException
+from pytapo.media_stream.session import HttpMediaSession
+from pytapo.media_stream._utils import StreamType
+
+
+class _PlainMediaCrypto:
+    def decrypt(self, data):
+        return data
+
+    def encrypt(self, data):
+        return data
+
+
+_original_aes_from_keyexchange = AESHelper.from_keyexchange_and_password
+
+
+def _media_crypto_from_keyexchange(
+    cls,
+    key_exchange,
+    cloud_password,
+    super_secret_key,
+    encryption_method,
+):
+    raw = (
+        key_exchange
+        if isinstance(key_exchange, str)
+        else key_exchange.decode("utf-8", errors="ignore")
+    )
+    if 'nonce=""' in raw:
+        return _PlainMediaCrypto()
+    return _original_aes_from_keyexchange(
+        key_exchange,
+        cloud_password,
+        super_secret_key,
+        encryption_method,
+    )
+
+
+AESHelper.from_keyexchange_and_password = classmethod(_media_crypto_from_keyexchange)
+
+
+async def _h200_media_start(self: HttpMediaSession) -> None:
+    request_line = f"POST /stream{self.query_params_str} HTTP/1.1".encode()
+    headers = {
+        b"Content-Type": b"multipart/mixed;boundary=" + self.client_boundary,
+        b"Connection": b"keep-alive",
+        b"Content-Length": b"-1",
+    }
+    if self.query_params_str and "playerId" in self.query_params:
+        headers[b"X-Client-UUID"] = self.query_params["playerId"].encode()
+
+    try:
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.ip, self.port),
+            timeout=CONNECTION_TIMEOUT,
+        )
+        await self._send_http_request(request_line, headers)
+        data = await self._reader.readuntil(b"\r\n\r\n")
+        _response_line, headers_block = data.split(b"\r\n", 1)
+        response_headers = parse_http_headers(headers_block)
+        content_length = int(response_headers.get("Content-Length", "0"))
+        if content_length > 0:
+            await self._reader.readexactly(content_length)
+
+        self._auth_data = {
+            item[0].strip().replace('"', ""): item[1].strip().replace('"', "")
+            for item in (
+                part.split("=")
+                for part in response_headers["WWW-Authenticate"].split(" ", 1)[1].split(",")
+            )
+        }
+        self._auth_data.update({
+            "username": self.username,
+            "cnonce": generate_nonce(24).decode(),
+            "nc": "00000001",
+            "qop": "auth",
+        })
+        challenge1 = hashlib.md5(
+            ":".join((self.username, self._auth_data["realm"], self.hashed_password)).encode(),
+        ).hexdigest()
+        challenge2 = hashlib.md5(b"POST:/stream").hexdigest()
+        self._auth_data["response"] = hashlib.md5(
+            b":".join((
+                challenge1.encode(),
+                self._auth_data["nonce"].encode(),
+                self._auth_data["nc"].encode(),
+                self._auth_data["cnonce"].encode(),
+                self._auth_data["qop"].encode(),
+                challenge2.encode(),
+            )),
+        ).hexdigest()
+        headers[b"Authorization"] = (
+            'Digest username="{username}",realm="{realm}",uri="/stream",'
+            'algorithm=MD5,nonce="{nonce}",nc={nc},cnonce="{cnonce}",'
+            'qop={qop},response="{response}",opaque="{opaque}"'.format(
+                **self._auth_data,
+            ).encode()
+        )
+        if "Set-Cookie" in response_headers:
+            headers[b"Cookie"] = response_headers["Set-Cookie"].split(";", 1)[0].encode()
+
+        if response_headers.get("Connection", "").lower() == "close":
+            self._writer.close()
+            await self._writer.wait_closed()
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_connection(self.ip, self.port),
+                timeout=CONNECTION_TIMEOUT,
+            )
+
+        await self._send_http_request(request_line, headers)
+        data = await self._reader.readuntil(b"\r\n\r\n")
+        response_line, headers_block = data.split(b"\r\n", 1)
+        _, status_code, _ = parse_http_response(response_line)
+        if status_code != 200:
+            raise HttpStatusCodeException(status_code)
+        response_headers = parse_http_headers(headers_block)
+        if "Key-Exchange" not in response_headers:
+            raise KeyExchangeMissingException
+
+        boundary = None
+        if "Content-Type" in response_headers:
+            try:
+                boundary = next(
+                    item for item in response_headers["Content-Type"].split(";")
+                    if item.startswith("boundary=")
+                ).split("=", 1)[1].encode()
+            except Exception:
+                boundary = None
+        if boundary:
+            self._device_boundary = boundary
+        else:
+            warnings.warn("H200 did not provide a media boundary; using the default.")
+
+        self._key_exchange = response_headers["Key-Exchange"]
+        self._aes = AESHelper.from_keyexchange_and_password(
+            self._key_exchange.encode(),
+            self.cloud_password.encode(),
+            self.super_secret_key.encode(),
+            self.encryptionMethod,
+        )
+        self._started = True
+        self._response_handler_task = asyncio.create_task(
+            self._device_response_handler_loop(),
+        )
+    except Exception:
+        try:
+            self._writer.close()
+        except Exception:
+            pass
+        self._started = False
+        raise
+
+
+HttpMediaSession.start = _h200_media_start
 
 
 def _normalize_mac(value):
@@ -135,3 +300,128 @@ def list_clips(host, user, password, cloud_password, date, device_id=""):
         clips.extend(_list_recordings_for_day(hub, camera, recording_date))
     clips.sort(key=lambda item: item["startTime"])
     return json.dumps(clips, ensure_ascii=False)
+
+
+def _audio_sample_rate(camera):
+    try:
+        config = camera.getAudioConfig()
+        value = config.get("audio_config", {}).get("microphone", {}).get("sampling_rate")
+        if value is not None:
+            return int(value) * 1000
+    except Exception:
+        pass
+    return 8000
+
+
+async def _download_ts(camera, start_time, end_time, video_path, audio_path):
+    video_file = Path(video_path)
+    audio_file = Path(audio_path)
+    video_file.parent.mkdir(parents=True, exist_ok=True)
+    audio_file.parent.mkdir(parents=True, exist_ok=True)
+    video_file.unlink(missing_ok=True)
+    audio_file.unlink(missing_ok=True)
+
+    sample_rate = _audio_sample_rate(camera)
+    audio_payload_type = None
+    video_bytes = 0
+    audio_bytes = 0
+    camera.getUserID()
+    media_session = camera.getMediaSession(StreamType.Download)
+    media_session.set_window_size(50)
+    async with media_session:
+        payload = {
+            "type": "request",
+            "seq": 1,
+            "params": {
+                "playback": {
+                    "client_id": camera.getUserID(),
+                    "channels": [0, 1],
+                    "scale": "1/1",
+                    "start_time": str(start_time),
+                    "end_time": str(end_time),
+                    "event_type": [1, 2],
+                },
+                "method": "get",
+            },
+        }
+        stream = media_session.transceive(json.dumps(payload))
+        with video_file.open("wb") as video_output, audio_file.open("wb") as audio_output:
+            while True:
+                try:
+                    response = await asyncio.wait_for(stream.__anext__(), timeout=10)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    break
+
+                if response.mimetype == "video/mp2t":
+                    video_output.write(response.plaintext)
+                    video_bytes += len(response.plaintext)
+                    if response.audioPayload:
+                        audio_output.write(response.audioPayload)
+                        audio_bytes += len(response.audioPayload)
+                    if response.audioPayloadType is not None:
+                        audio_payload_type = int(response.audioPayloadType)
+                    continue
+
+                if response.mimetype == "application/json":
+                    try:
+                        message = json.loads(response.plaintext.decode())
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    params = message.get("params", {})
+                    if (
+                        message.get("type") == "notification"
+                        and params.get("event_type") == "stream_status"
+                        and params.get("status") == "finished"
+                    ):
+                        break
+
+    if video_bytes == 0:
+        video_file.unlink(missing_ok=True)
+        audio_file.unlink(missing_ok=True)
+        raise RuntimeError("H200에서 영상 스트림을 받지 못했습니다.")
+
+    return {
+        "videoPath": str(video_file),
+        "audioPath": str(audio_file),
+        "videoBytes": video_bytes,
+        "audioBytes": audio_bytes,
+        "audioPayloadType": audio_payload_type,
+        "audioSampleRate": sample_rate,
+    }
+
+
+def download_clip(
+    host,
+    user,
+    password,
+    cloud_password,
+    device_id,
+    start_time,
+    end_time,
+    video_path,
+    audio_path,
+):
+    hub = Tapo(host, user, password, cloud_password)
+    cameras = _paired_cameras(hub)
+    if not cameras:
+        raise RuntimeError("H200에서 연결된 카메라를 찾지 못했습니다.")
+    camera = _pick_camera(cameras, device_id)
+    camera_client = Tapo(
+        host,
+        user,
+        password,
+        cloud_password,
+        childID=camera["device_id"],
+    )
+    result = asyncio.run(
+        _download_ts(
+            camera_client,
+            int(start_time),
+            int(end_time),
+            video_path,
+            audio_path,
+        )
+    )
+    return json.dumps(result, ensure_ascii=False)

@@ -22,7 +22,8 @@ Android 앱이 실행 중일 때 H200/D230에 직접 연결해 녹화 목록을 
 현재 2차 목표는 단계별로 진행 중입니다.
 
 - 2차 1단계 완료: H200 직접 연결 설정 화면과 날짜별 녹화 목록 조회 경로
-- 다음 단계: 직접 녹화 다운로드, MPEG-TS 수신, Android MP4 변환, 캐시·MediaStore 저장
+- 2차 2단계 구현: 직접 MPEG-TS/G.711 수신과 Android MP4 변환 경로
+- 남은 검증: 실제 H200/D230 및 Android 기기에서 다운로드·오디오·재생 확인
 
 ## 재생과 기기 저장
 
@@ -183,15 +184,17 @@ android/build/outputs/apk/debug/android-debug.apk
 | 카메라 선택 | H200 paired camera API | D230 `device_id` 또는 D230/doorbell 우선 선택 |
 | 날짜 조회 | `searchDateWithVideo` | 녹화가 존재하는 날짜 확인 |
 | 영상 목록 | `searchVideoWithUTC` | 시작 시각·종료 시각·재생 길이 반환 |
+| 녹화 수신 | H200 media stream port 8800 | MPEG-TS 영상과 G.711 오디오를 앱 내부 cache에 임시 저장 |
+| MP4 변환 | Android Media3 Transformer | H.264 영상과 WAV 변환 오디오를 MP4로 생성 |
 
-직접 다운로드와 MP4 변환은 아직 이 표에 추가하지 않았습니다. 현재 Android APK는 실제 H200 장비에서 목록 조회를 확인하는 중간 체크포인트입니다.
+직접 다운로드와 MP4 변환 코드는 추가했지만, 실제 H200/D230 장비와 Android 기기에서의 코덱·네트워크 동작은 아직 확인하지 못했습니다.
 
 ## 다음 작업
 
 1. JDK 17, Android SDK, Python 3.13을 준비하고 `assembleDebug`로 APK 생성
 2. APK를 Android 기기에 설치하고 H200 주소·계정을 입력해 직접 목록 조회 확인
-3. 직접 녹화 다운로드와 MPEG-TS 수신 연결
-4. Android MP4 변환, 캐시·MediaStore 저장, 플레이어 연결
+3. 실제 H200/D230에서 직접 다운로드와 오디오 포함 MP4 생성 확인
+4. 실제 기기에서 캐시 재생·MediaStore 저장·화면 회전 확인
 
 ## 작업 체크포인트
 
@@ -214,6 +217,6 @@ PC의 `172.25.6.11:8092`에 의존하지 않고, 앱이 실행 중일 때 Androi
 - PC 서버 주소 입력과 HTTP API 의존성 제거
 - 다운로드 완료 후 앱 내부 캐시·MediaStore에 저장
 
-현재는 첫 번째 항목의 직접 목록 조회까지 구현했습니다. 실제 H200/D230에서 목록이 확인되면 다음 작업 단위로 다운로드 스트림과 MP4 변환을 진행합니다.
+현재는 직접 목록 조회와 다운로드·MP4 변환 경로까지 구현했습니다. 실제 H200/D230에서 네트워크·오디오·재생을 확인한 뒤, 남은 오류와 중복 저장 처리를 보강합니다.
 
 실제 H200 연결 테스트 전에는 Web UI를 신뢰하는 LAN/VPN에만 노출하세요. Web UI 자체 인증은 없습니다.

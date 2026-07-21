@@ -31,7 +31,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -70,7 +69,7 @@ class MainActivity : Activity() {
     private var selectedDate = dateFormat.format(Calendar.getInstance().time)
     private var clips: List<Clip> = emptyList()
     private var activeClip: Clip? = null
-    private var activeClient: ApiClient? = null
+    private var activeVideoFile: File? = null
     private var mediaPlayer: ExoPlayer? = null
     private var busy = false
     private var fullscreen = false
@@ -309,7 +308,7 @@ class MainActivity : Activity() {
             return
         }
         activeClip = null
-        activeClient = null
+        activeVideoFile = null
         releasePlayer()
         downloadButton.isEnabled = false
         saveH200Settings(settings)
@@ -348,38 +347,79 @@ class MainActivity : Activity() {
     private fun prepareAndPlay(index: Int) {
         if (busy) return
         val clip = clips.getOrNull(index) ?: return
-        if (clip.playUrl.isBlank()) {
-            status.text = "직접 연결 목록 조회 성공\n이 영상의 다운로드·변환은 다음 단계에서 연결합니다"
-            return
-        }
-        val baseUrl = try {
-            validatedEndpoint()
+        val settings = try {
+            validatedH200Settings()
         } catch (error: IllegalArgumentException) {
-            showError(error)
+            status.text = error.message ?: "H200 연결 설정을 입력하세요"
             return
         }
-        saveEndpoint()
-        setBusy(true, "영상 준비 중")
+        val stem = "h200-${clip.startTime}-${clip.endTime}"
+        val cached = File(cacheDir, "$stem.mp4")
+        if (cached.exists() && cached.length() > 0) {
+            activeClip = clip
+            activeVideoFile = cached
+            startCachedPlayback(cached)
+            video.requestFocus()
+            showPlayerActions()
+            return
+        }
+
+        val videoTs = File(cacheDir, "$stem.ts")
+        val audioRaw = File(cacheDir, "$stem.audio")
+        val audioWav = File(cacheDir, "$stem.wav")
+        setBusy(true, "H200 영상 다운로드 중\n${shortFilename(stem)}\n변환 준비 중")
         executor.execute {
             try {
-                val client = ApiClient(baseUrl)
-                if (!clip.downloadedOnServer) {
-                    val jobId = client.startClipDownload(clip, selectedDate)
-                    client.waitForJob(jobId) { message ->
-                        runOnUiThread {
-                            status.text = "서버 준비 중\n${shortFilename(clip.filename)}\n$message"
-                        }
-                    }
+                val directDownload = DirectH200Client(applicationContext).download(
+                    settings,
+                    clip,
+                    videoTs,
+                    audioRaw,
+                )
+                val transcoder = Mp4Transcoder(applicationContext)
+                val wav = if (
+                    directDownload.audioBytes > 0 &&
+                    directDownload.audioPayloadType != null
+                ) {
+                    transcoder.writeWav(
+                        audioRaw,
+                        audioWav,
+                        directDownload.audioPayloadType,
+                        directDownload.audioSampleRate,
+                    )
+                    audioWav
+                } else {
+                    null
                 }
-                val cached = cacheVideo(client, clip)
                 runOnUiThread {
-                    activeClip = clip
-                    activeClient = client
-                    startCachedPlayback(cached)
-                    video.requestFocus()
-                    showPlayerActions()
+                    status.text = "MP4 변환 중\n${shortFilename(stem)}\nAndroid Media3 처리 중"
+                    transcoder.transcode(
+                        videoTs,
+                        wav,
+                        directDownload.audioPayloadType,
+                        cached,
+                        onCompleted = {
+                            videoTs.delete()
+                            audioRaw.delete()
+                            audioWav.delete()
+                            activeClip = clip
+                            activeVideoFile = cached
+                            startCachedPlayback(cached)
+                            video.requestFocus()
+                            showPlayerActions()
+                        },
+                        onError = { error ->
+                            videoTs.delete()
+                            audioRaw.delete()
+                            audioWav.delete()
+                            showError(error)
+                        },
+                    )
                 }
             } catch (error: Exception) {
+                videoTs.delete()
+                audioRaw.delete()
+                audioWav.delete()
                 showError(error)
             }
         }
@@ -388,15 +428,15 @@ class MainActivity : Activity() {
     private fun downloadCurrentVideo() {
         if (busy) return
         val clip = activeClip
-        val client = activeClient
-        if (clip == null || client == null) {
+        val videoFile = activeVideoFile
+        if (clip == null || videoFile == null || !videoFile.exists()) {
             status.text = "먼저 영상을 선택하세요"
             return
         }
         setBusy(true, "기기에 저장 중")
         executor.execute {
             try {
-                saveVideo(client, clip)
+                saveCachedVideo(videoFile, clip)
                 runOnUiThread {
                     downloadButton.contentDescription = "저장됨"
                     setBusy(false, "기기에 저장됨: ${clip.localTime}")
@@ -520,55 +560,17 @@ class MainActivity : Activity() {
         fullscreenButton.text = "⛶"
     }
 
-    private fun cacheVideo(client: ApiClient, clip: Clip): File {
-        val cacheFile = File(cacheDir, "h200-${clip.startTime}-${clip.endTime}.mp4")
-        if (cacheFile.exists() && cacheFile.length() > 0) return cacheFile
-
-        val temporary = File(cacheDir, "${cacheFile.name}.download")
-        if (temporary.exists()) temporary.delete()
-        var lastReportedBytes = 0L
-        try {
-            FileOutputStream(temporary).use { output ->
-                client.download(clip.playUrl, output) { downloaded, total ->
-                    if (downloaded == total || downloaded - lastReportedBytes >= 512 * 1024) {
-                        lastReportedBytes = downloaded
-                        val message = formatDownloadStatus(
-                            "재생 준비 중",
-                            clip.filename,
-                            downloaded,
-                            total,
-                        )
-                        runOnUiThread { status.text = message }
-                    }
-                }
-            }
-            if (!temporary.renameTo(cacheFile)) {
-                temporary.copyTo(cacheFile, overwrite = true)
-                temporary.delete()
-            }
-            return cacheFile
-        } catch (error: Exception) {
-            temporary.delete()
-            throw error
+    private fun saveCachedVideo(videoFile: File, clip: Clip): Uri {
+        val safeName = "h200-${clip.startTime}.mp4"
+        runOnUiThread {
+            status.text = formatDownloadStatus(
+                "휴대폰에 저장 중",
+                safeName,
+                0,
+                videoFile.length(),
+            )
         }
-    }
-
-    private fun saveVideo(client: ApiClient, clip: Clip): Uri {
-        val safeName = clip.filename.substringAfterLast('/').ifBlank { "h200-${clip.startTime}.mp4" }
-        var lastReportedBytes = 0L
-        val progress: (Long, Long) -> Unit = { downloaded, total ->
-            if (downloaded == total || downloaded - lastReportedBytes >= 512 * 1024) {
-                lastReportedBytes = downloaded
-                val message = formatDownloadStatus(
-                    "휴대폰에 저장 중",
-                    safeName,
-                    downloaded,
-                    total,
-                )
-                runOnUiThread { status.text = message }
-            }
-        }
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, safeName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -579,9 +581,8 @@ class MainActivity : Activity() {
                 ?: error("휴대폰 저장 공간을 열 수 없습니다")
             try {
                 contentResolver.openOutputStream(uri)?.use { output ->
-                    client.download(clip.playUrl, output, progress)
-                }
-                    ?: error("영상 파일을 열 수 없습니다")
+                    videoFile.inputStream().use { input -> input.copyTo(output) }
+                } ?: error("영상 파일을 열 수 없습니다")
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
@@ -592,7 +593,7 @@ class MainActivity : Activity() {
             }
         }
         val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), safeName)
-        FileOutputStream(file).use { output -> client.download(clip.playUrl, output, progress) }
+        videoFile.copyTo(file, overwrite = true)
         return Uri.fromFile(file)
     }
 
@@ -678,17 +679,6 @@ class MainActivity : Activity() {
             .apply()
     }
 
-    private fun endpointValue(): String = h200Host.text.toString().trim().trimEnd('/')
-
-    private fun validatedEndpoint(): String {
-        val value = endpointValue()
-        require(value.isNotBlank()) { "서버 주소를 입력하세요" }
-        require(value.startsWith("http://") || value.startsWith("https://")) {
-            "서버 주소는 http:// 또는 https://로 시작해야 합니다"
-        }
-        return value
-    }
-
     private fun formatBytes(value: Long): String =
         "%.1f MB".format(Locale.US, value / (1024.0 * 1024.0))
 
@@ -710,10 +700,6 @@ class MainActivity : Activity() {
             formatBytes(downloaded)
         }
         return "$title\n${shortFilename(filename)}\n$progress"
-    }
-
-    private fun saveEndpoint() {
-        getPreferences(Context.MODE_PRIVATE).edit().putString("endpoint", endpointValue()).apply()
     }
 
     private fun setBusy(value: Boolean, message: String) {

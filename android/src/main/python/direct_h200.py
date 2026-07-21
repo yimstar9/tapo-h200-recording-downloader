@@ -347,7 +347,15 @@ def _audio_sample_rate(camera):
     return None
 
 
-async def _download_ts_once(camera, start_time, end_time, video_path, audio_path):
+async def _download_ts_once(
+    media_session,
+    user_id,
+    sample_rate,
+    start_time,
+    end_time,
+    video_path,
+    audio_path,
+):
     video_file = Path(video_path)
     audio_file = Path(audio_path)
     video_file.parent.mkdir(parents=True, exist_ok=True)
@@ -355,21 +363,17 @@ async def _download_ts_once(camera, start_time, end_time, video_path, audio_path
     video_file.unlink(missing_ok=True)
     audio_file.unlink(missing_ok=True)
 
-    sample_rate = _audio_sample_rate(camera)
     audio_payload_type = None
     video_bytes = 0
     audio_bytes = 0
     finished = False
-    camera.getUserID()
-    media_session = camera.getMediaSession(StreamType.Download)
-    media_session.set_window_size(50)
     async with media_session:
         payload = {
             "type": "request",
             "seq": 1,
             "params": {
                 "playback": {
-                    "client_id": camera.getUserID(),
+                    "client_id": user_id,
                     "channels": [0, 1],
                     "scale": "1/1",
                     "start_time": str(start_time),
@@ -424,13 +428,23 @@ async def _download_ts_once(camera, start_time, end_time, video_path, audio_path
     }
 
 
-async def _download_ts(camera, start_time, end_time, video_path, audio_path):
+async def _download_ts(
+    media_sessions,
+    user_id,
+    sample_rate,
+    start_time,
+    end_time,
+    video_path,
+    audio_path,
+):
     video_file = Path(video_path)
     audio_file = Path(audio_path)
     result = None
     for attempt in range(2):
         result = await _download_ts_once(
-            camera,
+            media_sessions[attempt],
+            user_id,
+            sample_rate,
             start_time,
             end_time,
             video_path,
@@ -455,31 +469,37 @@ async def _download_ts(camera, start_time, end_time, video_path, audio_path):
     }
 
 
-def _run_async(function, *args):
-    """Run an async operation on a thread that owns its event loop."""
+def _run_coroutine(function, *args):
+    """Run a coroutine on the current thread's dedicated event loop."""
+    loop = asyncio.new_event_loop()
+    coroutine = None
+    try:
+        asyncio.set_event_loop(loop)
+        coroutine = function(*args)
+        return loop.run_until_complete(coroutine)
+    finally:
+        if coroutine is not None and getattr(coroutine, "cr_frame", None) is not None:
+            coroutine.close()
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except BaseException:
+            pass
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
+def _run_in_worker(function, *args):
+    """Run setup and media work on a thread without an existing event loop."""
     result = []
     errors = []
 
     def runner():
-        loop = asyncio.new_event_loop()
-        coroutine = None
         try:
-            asyncio.set_event_loop(loop)
-            coroutine = function(*args)
-            result.append(loop.run_until_complete(coroutine))
+            result.append(function(*args))
         except BaseException as error:
             errors.append(error)
-        finally:
-            if coroutine is not None and getattr(coroutine, "cr_frame", None) is not None:
-                coroutine.close()
-            try:
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            except BaseException:
-                pass
-            asyncio.set_event_loop(None)
-            loop.close()
 
-    thread = threading.Thread(target=runner, name="h200-media-loop")
+    thread = threading.Thread(target=runner, name="h200-download-worker")
     thread.start()
     thread.join()
     if errors:
@@ -487,7 +507,7 @@ def _run_async(function, *args):
     return result[0]
 
 
-async def _download_clip_async(
+def _download_clip_worker(
     host,
     user,
     password,
@@ -498,7 +518,7 @@ async def _download_clip_async(
     video_path,
     audio_path,
 ):
-    """Create H200 clients inside the worker loop before opening media IO."""
+    """Create synchronous Tapo clients before starting the media event loop."""
     hub = Tapo(host, user, password, cloud_password)
     cameras = _paired_cameras(hub)
     if not cameras:
@@ -511,8 +531,18 @@ async def _download_clip_async(
         cloud_password,
         childID=camera["device_id"],
     )
-    return await _download_ts(
-        camera_client,
+    user_id = camera_client.getUserID()
+    sample_rate = _audio_sample_rate(camera_client)
+    media_sessions = []
+    for _ in range(2):
+        media_session = camera_client.getMediaSession(StreamType.Download)
+        media_session.set_window_size(50)
+        media_sessions.append(media_session)
+    return _run_coroutine(
+        _download_ts,
+        media_sessions,
+        user_id,
+        sample_rate,
         int(start_time),
         int(end_time),
         video_path,
@@ -531,8 +561,8 @@ def download_clip(
     video_path,
     audio_path,
 ):
-    result = _run_async(
-        _download_clip_async,
+    result = _run_in_worker(
+        _download_clip_worker,
         host,
         user,
         password,

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import threading
 import uuid
 import warnings
 from datetime import datetime
@@ -417,6 +418,30 @@ async def _download_ts(camera, start_time, end_time, video_path, audio_path):
     }
 
 
+def _run_async(function, *args):
+    """Run an async download without nesting an event loop in the caller."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(function(*args))
+
+    result = []
+    errors = []
+
+    def runner():
+        try:
+            result.append(asyncio.run(function(*args)))
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=runner, name="h200-media-loop")
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+    return result[0]
+
+
 def download_clip(
     host,
     user,
@@ -440,13 +465,12 @@ def download_clip(
         cloud_password,
         childID=camera["device_id"],
     )
-    result = asyncio.run(
-        _download_ts(
-            camera_client,
-            int(start_time),
-            int(end_time),
-            video_path,
-            audio_path,
-        )
+    result = _run_async(
+        _download_ts,
+        camera_client,
+        int(start_time),
+        int(end_time),
+        video_path,
+        audio_path,
     )
     return json.dumps(result, ensure_ascii=False)

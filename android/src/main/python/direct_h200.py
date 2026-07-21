@@ -19,6 +19,78 @@ from pytapo.media_stream.error import HttpStatusCodeException, KeyExchangeMissin
 from pytapo.media_stream.session import HttpMediaSession
 from pytapo.media_stream._utils import StreamType
 
+MEDIA_WINDOW_SIZE = 100
+FILE_BUFFER_SIZE = 1024 * 1024
+PTS_CLOCK = 90_000
+PTS_GRACE_SECONDS = 1.0
+MAX_BYTES_PER_SECOND = 2 * 1024 * 1024
+MINIMUM_MAX_VIDEO_BYTES = 8 * 1024 * 1024
+
+
+class _MpegTsDurationTracker:
+    """Track video PES PTS so a broken H200 end notification cannot loop forever."""
+
+    def __init__(self, target_seconds):
+        self.target_ticks = max(1.0, float(target_seconds) + PTS_GRACE_SECONDS) * PTS_CLOCK
+        self.first_pts = None
+        self.latest_pts = None
+        self.pending = b""
+
+    def feed(self, data):
+        if not data:
+            return False
+        self.pending += bytes(data)
+        offset = 0
+        while len(self.pending) - offset >= 188:
+            if self.pending[offset] != 0x47:
+                next_sync = self.pending.find(b"\x47", offset + 1)
+                if next_sync < 0:
+                    self.pending = self.pending[-187:]
+                    return False
+                offset = next_sync
+                continue
+
+            packet = self.pending[offset : offset + 188]
+            offset += 188
+            pts = self._video_pts(packet)
+            if pts is not None:
+                if self.first_pts is None:
+                    self.first_pts = pts
+                self.latest_pts = pts
+                elapsed = (pts - self.first_pts) & ((1 << 33) - 1)
+                if elapsed >= self.target_ticks:
+                    self.pending = self.pending[offset:]
+                    return True
+
+        self.pending = self.pending[offset:]
+        return False
+
+    @staticmethod
+    def _video_pts(packet):
+        if len(packet) != 188 or not (packet[1] & 0x40):
+            return None
+        adaptation_control = (packet[3] >> 4) & 0x03
+        if adaptation_control not in (1, 3):
+            return None
+        payload_offset = 4
+        if adaptation_control == 3:
+            adaptation_length = packet[4]
+            payload_offset += 1 + adaptation_length
+        if payload_offset + 14 > len(packet):
+            return None
+        payload = packet[payload_offset:]
+        if payload[:3] != b"\x00\x00\x01" or not (0xE0 <= payload[3] <= 0xEF):
+            return None
+        if (payload[7] & 0xC0) not in (0x80, 0xC0):
+            return None
+        return (
+            ((payload[9] >> 1) & 0x07) << 30
+            | (payload[10] << 22)
+            | ((payload[11] >> 1) << 15)
+            | (payload[12] << 7)
+            | (payload[13] >> 1)
+        )
+
 
 class _PlainMediaCrypto:
     def decrypt(self, data):
@@ -367,6 +439,11 @@ async def _download_ts_once(
     video_bytes = 0
     audio_bytes = 0
     finished = False
+    duration_tracker = _MpegTsDurationTracker(end_time - start_time)
+    max_video_bytes = max(
+        MINIMUM_MAX_VIDEO_BYTES,
+        int(max(1, end_time - start_time) * MAX_BYTES_PER_SECOND),
+    )
     async with media_session:
         payload = {
             "type": "request",
@@ -384,40 +461,47 @@ async def _download_ts_once(
             },
         }
         stream = media_session.transceive(json.dumps(payload))
-        with video_file.open("wb") as video_output, audio_file.open("wb") as audio_output:
-            while True:
-                try:
-                    response = await asyncio.wait_for(stream.__anext__(), timeout=10)
-                except StopAsyncIteration:
-                    break
-                except asyncio.TimeoutError:
-                    break
+        with (
+            video_file.open("wb", buffering=FILE_BUFFER_SIZE) as video_output,
+            audio_file.open("wb", buffering=FILE_BUFFER_SIZE) as audio_output,
+        ):
+            try:
+                async for response in stream:
 
-                if response.mimetype == "video/mp2t":
-                    video_output.write(response.plaintext)
-                    video_bytes += len(response.plaintext)
-                    if response.audioPayload:
-                        audio_output.write(response.audioPayload)
-                        audio_bytes += len(response.audioPayload)
-                    if response.audioPayloadType is not None:
-                        audio_payload_type = int(response.audioPayloadType)
-                        if sample_rate is None:
-                            sample_rate = 16000 if audio_payload_type == 0 else 8000
-                    continue
-
-                if response.mimetype == "application/json":
-                    try:
-                        message = json.loads(response.plaintext.decode())
-                    except (UnicodeDecodeError, json.JSONDecodeError):
+                    if response.mimetype == "video/mp2t":
+                        video_output.write(response.plaintext)
+                        video_bytes += len(response.plaintext)
+                        if response.audioPayload:
+                            audio_output.write(response.audioPayload)
+                            audio_bytes += len(response.audioPayload)
+                        if response.audioPayloadType is not None:
+                            audio_payload_type = int(response.audioPayloadType)
+                            if sample_rate is None:
+                                sample_rate = 16000 if audio_payload_type == 0 else 8000
+                        if (
+                            duration_tracker.feed(response.plaintext)
+                            or video_bytes >= max_video_bytes
+                        ):
+                            finished = True
+                            break
                         continue
-                    params = message.get("params", {})
-                    if (
-                        message.get("type") == "notification"
-                        and params.get("event_type") == "stream_status"
-                        and params.get("status") == "finished"
-                    ):
-                        finished = True
-                        break
+
+                    if response.mimetype == "application/json":
+                        try:
+                            message = json.loads(response.plaintext.decode())
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        params = message.get("params", {})
+                        if (
+                            message.get("type") == "notification"
+                            and params.get("event_type") == "stream_status"
+                            and params.get("status") == "finished"
+                        ):
+                            finished = True
+                            break
+            except asyncio.TimeoutError:
+                # HttpMediaSession's own no-data timeout marks the stream end.
+                pass
 
     return {
         "videoBytes": video_bytes,
@@ -536,7 +620,7 @@ def _download_clip_worker(
     media_sessions = []
     for _ in range(2):
         media_session = camera_client.getMediaSession(StreamType.Download)
-        media_session.set_window_size(50)
+        media_session.set_window_size(MEDIA_WINDOW_SIZE)
         media_sessions.append(media_session)
     return _run_coroutine(
         _download_ts,

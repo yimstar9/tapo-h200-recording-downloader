@@ -23,10 +23,13 @@ class Mp4Transcoder(private val context: Context) {
         onError: (ExportException) -> Unit,
     ) {
         output.delete()
-        val transformer = Transformer.Builder(context)
+        val hasAudio = audioInput != null && audioPayloadType != null && audioInput.length() > 0
+        val transformerBuilder = Transformer.Builder(context)
             .setVideoMimeType(MimeTypes.VIDEO_H264)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .addListener(object : Transformer.Listener {
+        if (hasAudio) {
+            transformerBuilder.setAudioMimeType(MimeTypes.AUDIO_AAC)
+        }
+        val transformer = transformerBuilder.addListener(object : Transformer.Listener {
                 override fun onCompleted(
                     composition: Composition,
                     exportResult: ExportResult,
@@ -47,7 +50,8 @@ class Mp4Transcoder(private val context: Context) {
         val videoItem = EditedMediaItem.Builder(
             MediaItem.fromUri(Uri.fromFile(videoInput)),
         ).setRemoveAudio(true).build()
-        if (audioInput != null && audioPayloadType != null && audioInput.length() > 0) {
+        if (hasAudio) {
+            checkNotNull(audioInput)
             val audioItem = EditedMediaItem.Builder(
                 MediaItem.fromUri(Uri.fromFile(audioInput)),
             ).setRemoveVideo(true).build()

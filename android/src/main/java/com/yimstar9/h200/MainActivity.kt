@@ -40,7 +40,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     companion object {
-        private const val CACHE_FORMAT_VERSION = "audio1"
+        private const val CACHE_FORMAT_VERSION = "audio2"
         private const val H200_HOST_KEY = "h200_host"
         private const val H200_USER_KEY = "h200_user"
         private const val H200_PASSWORD_KEY = "h200_password"
@@ -419,9 +419,11 @@ class MainActivity : Activity() {
         clips.forEachIndexed { index, clip ->
             val button = Button(this).apply {
                 val cached = cachedVideoFile(clip)
+                val previousCached = previousCachedVideoFile(clip)
                 val legacyCached = legacyCachedVideoFile(clip)
                 val downloaded = if (
                     (cached.isFile && cached.length() > 0) ||
+                    (previousCached.isFile && previousCached.length() > 0) ||
                     (legacyCached.isFile && legacyCached.length() > 0)
                 ) {
                     " · ✓ 다운로드됨"
@@ -446,7 +448,7 @@ class MainActivity : Activity() {
             return
         }
         val stem = clipStem(clip)
-        val cached = cachedVideoFile(clip)
+                val cached = cachedVideoFile(clip)
         if (cached.exists() && cached.length() > 0) {
             activeClip = clip
             activeVideoFile = cached
@@ -490,7 +492,17 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     directDownloadFile = null
                     root.removeCallbacks(updateDirectDownloadStatus)
-                    status.text = "MP4 변환 중\n${shortFilename(stem)}\nAndroid Media3 처리 중"
+                    val audioLabel = if (directDownload.audioBytes > 0) {
+                        val codec = when (directDownload.audioPayloadType) {
+                            0 -> "PCMU"
+                            8 -> "PCMA"
+                            else -> "G.711"
+                        }
+                        "오디오 ${formatBytes(directDownload.audioBytes)} · $codec ${directDownload.audioSampleRate}Hz"
+                    } else {
+                        "오디오 데이터 없음"
+                    }
+                    status.text = "MP4 변환 중\n${shortFilename(stem)}\n$audioLabel"
                     try {
                         transcoder.transcode(
                             videoTs,
@@ -744,6 +756,9 @@ class MainActivity : Activity() {
 
     private fun cachedVideoFile(clip: Clip): File =
         File(cacheDir, "${clipStem(clip)}.mp4")
+
+    private fun previousCachedVideoFile(clip: Clip): File =
+        File(cacheDir, "h200-audio1-${clip.startTime}-${clip.endTime}.mp4")
 
     private fun legacyCachedVideoFile(clip: Clip): File =
         File(cacheDir, "h200-${clip.startTime}-${clip.endTime}.mp4")

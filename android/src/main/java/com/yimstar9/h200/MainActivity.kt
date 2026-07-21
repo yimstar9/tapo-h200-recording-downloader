@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -37,10 +38,19 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
+    companion object {
+        private const val H200_HOST_KEY = "h200_host"
+        private const val H200_USER_KEY = "h200_user"
+        private const val H200_PASSWORD_KEY = "h200_password"
+        private const val H200_CLOUD_PASSWORD_KEY = "h200_cloud_password"
+        private const val H200_DEVICE_ID_KEY = "h200_device_id"
+    }
+
     private val executor = Executors.newSingleThreadExecutor()
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private lateinit var root: LinearLayout
-    private lateinit var endpoint: EditText
+    private lateinit var h200Host: EditText
+    private lateinit var h200SettingsButton: Button
     private lateinit var playerFrame: FrameLayout
     private lateinit var dateButton: Button
     private lateinit var status: TextView
@@ -89,7 +99,12 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         buildUi()
-        loadClips()
+        if (hasSavedH200Settings()) {
+            loadClips()
+        } else {
+            status.text = "H200 연결 설정을 입력하세요"
+            root.post { showH200Settings() }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -121,15 +136,26 @@ class MainActivity : Activity() {
                 insets
             }
         }
-        endpoint = EditText(this).apply {
+        h200Host = EditText(this).apply {
             setSingleLine(true)
             setText(getPreferences(Context.MODE_PRIVATE).getString(
-                "endpoint",
-                "http://172.25.6.11:8092",
+                H200_HOST_KEY,
+                "",
             ))
-            hint = "서버 주소"
+            hint = "H200 주소 (예: 172.25.0.6)"
         }
-        root.addView(endpoint, LinearLayout.LayoutParams(-1, dp(54)))
+        h200SettingsButton = Button(this).apply {
+            text = "⚙"
+            textSize = 20f
+            contentDescription = "H200 연결 설정"
+            setOnClickListener { showH200Settings() }
+        }
+        val h200Header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(h200Host, LinearLayout.LayoutParams(0, dp(54), 1f))
+            addView(h200SettingsButton, LinearLayout.LayoutParams(dp(58), dp(54)))
+        }
+        root.addView(h200Header, LinearLayout.LayoutParams(-1, dp(54)))
 
         playerFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -276,25 +302,25 @@ class MainActivity : Activity() {
 
     private fun loadClips() {
         if (busy) return
-        val baseUrl = try {
-            validatedEndpoint()
+        val settings = try {
+            validatedH200Settings()
         } catch (error: IllegalArgumentException) {
-            showError(error)
+            status.text = error.message ?: "H200 연결 설정을 입력하세요"
             return
         }
         activeClip = null
         activeClient = null
         releasePlayer()
         downloadButton.isEnabled = false
-        saveEndpoint()
-        setBusy(true, "목록 조회 중")
+        saveH200Settings(settings)
+        setBusy(true, "H200 연결 중\n녹화 목록 조회 중")
         executor.execute {
             try {
-                val result = ApiClient(baseUrl).list(selectedDate)
+                val result = DirectH200Client(applicationContext).list(settings, selectedDate)
                 runOnUiThread {
                     clips = result
                     renderClips()
-                    setBusy(false, "${result.size}개 녹화")
+                    setBusy(false, "직접 조회 성공 · ${result.size}개 녹화")
                 }
             } catch (error: Exception) {
                 showError(error)
@@ -322,6 +348,10 @@ class MainActivity : Activity() {
     private fun prepareAndPlay(index: Int) {
         if (busy) return
         val clip = clips.getOrNull(index) ?: return
+        if (clip.playUrl.isBlank()) {
+            status.text = "직접 연결 목록 조회 성공\n이 영상의 다운로드·변환은 다음 단계에서 연결합니다"
+            return
+        }
         val baseUrl = try {
             validatedEndpoint()
         } catch (error: IllegalArgumentException) {
@@ -465,7 +495,8 @@ class MainActivity : Activity() {
     private fun toggleFullscreen() {
         fullscreen = !fullscreen
         val visibility = if (fullscreen) View.GONE else View.VISIBLE
-        endpoint.visibility = visibility
+        h200Host.visibility = visibility
+        h200SettingsButton.visibility = visibility
         dateControls.visibility = visibility
         statusScroll.visibility = visibility
         listTitle.visibility = visibility
@@ -565,7 +596,89 @@ class MainActivity : Activity() {
         return Uri.fromFile(file)
     }
 
-    private fun endpointValue(): String = endpoint.text.toString().trim().trimEnd('/')
+    private fun hasSavedH200Settings(): Boolean =
+        getPreferences(Context.MODE_PRIVATE)
+            .getString(H200_HOST_KEY, "")
+            .orEmpty()
+            .isNotBlank()
+
+    private fun showH200Settings() {
+        val preferences = getPreferences(Context.MODE_PRIVATE)
+        val user = EditText(this).apply {
+            setSingleLine(true)
+            hint = "Tapo 사용자 이름"
+            setText(preferences.getString(H200_USER_KEY, "admin"))
+        }
+        val password = EditText(this).apply {
+            setSingleLine(true)
+            hint = "H200/카메라 계정 비밀번호"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(preferences.getString(H200_PASSWORD_KEY, ""))
+        }
+        val cloudPassword = EditText(this).apply {
+            setSingleLine(true)
+            hint = "Tapo cloud 비밀번호 (같으면 비워도 됨)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(preferences.getString(H200_CLOUD_PASSWORD_KEY, ""))
+        }
+        val deviceId = EditText(this).apply {
+            setSingleLine(true)
+            hint = "D230 device_id (선택)"
+            setText(preferences.getString(H200_DEVICE_ID_KEY, ""))
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), 0, dp(24), 0)
+            addView(user, LinearLayout.LayoutParams(-1, dp(52)))
+            addView(password, LinearLayout.LayoutParams(-1, dp(52)))
+            addView(cloudPassword, LinearLayout.LayoutParams(-1, dp(52)))
+            addView(deviceId, LinearLayout.LayoutParams(-1, dp(52)))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("H200 직접 연결 설정")
+            .setMessage("H200 주소는 상단에 입력하세요. 비밀번호는 앱 내부 설정에 저장됩니다.")
+            .setView(fields)
+            .setNegativeButton("취소", null)
+            .setPositiveButton("저장하고 조회") { _, _ ->
+                preferences.edit()
+                    .putString(H200_HOST_KEY, h200Host.text.toString().trim())
+                    .putString(H200_USER_KEY, user.text.toString().trim())
+                    .putString(H200_PASSWORD_KEY, password.text.toString())
+                    .putString(H200_CLOUD_PASSWORD_KEY, cloudPassword.text.toString())
+                    .putString(H200_DEVICE_ID_KEY, deviceId.text.toString().trim())
+                    .apply()
+                loadClips()
+            }
+            .show()
+    }
+
+    private fun validatedH200Settings(): H200Settings {
+        val host = h200Host.text.toString().trim()
+        require(host.isNotBlank()) { "H200 주소를 입력하세요" }
+        require(!host.contains("://")) { "H200 주소에는 http://를 붙이지 마세요" }
+        val preferences = getPreferences(Context.MODE_PRIVATE)
+        val user = preferences.getString(H200_USER_KEY, "admin").orEmpty().ifBlank { "admin" }
+        val password = preferences.getString(H200_PASSWORD_KEY, "").orEmpty()
+        require(password.isNotBlank()) { "H200 연결 설정에서 비밀번호를 입력하세요" }
+        val cloudPassword = preferences.getString(H200_CLOUD_PASSWORD_KEY, "")
+            .orEmpty()
+            .ifBlank { password }
+        return H200Settings(
+            host = host,
+            user = user,
+            password = password,
+            cloudPassword = cloudPassword,
+            deviceId = preferences.getString(H200_DEVICE_ID_KEY, "").orEmpty(),
+        )
+    }
+
+    private fun saveH200Settings(settings: H200Settings) {
+        getPreferences(Context.MODE_PRIVATE).edit()
+            .putString(H200_HOST_KEY, settings.host)
+            .apply()
+    }
+
+    private fun endpointValue(): String = h200Host.text.toString().trim().trimEnd('/')
 
     private fun validatedEndpoint(): String {
         val value = endpointValue()
@@ -606,7 +719,8 @@ class MainActivity : Activity() {
     private fun setBusy(value: Boolean, message: String) {
         busy = value
         status.text = message
-        endpoint.isEnabled = !value
+        h200Host.isEnabled = !value
+        h200SettingsButton.isEnabled = !value
         dateButton.isEnabled = !value
         val playerReady = !value && activeClip != null && mediaPlayer != null
         playPauseButton.isEnabled = playerReady

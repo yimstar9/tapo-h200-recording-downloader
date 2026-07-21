@@ -1,6 +1,6 @@
 # H200 녹화 Android 앱
 
-루트 Python Web UI(`h200_web.py`)에 연결해 H200/D230 녹화 목록을 조회하고, 영상을 서버에서 준비한 뒤 Android의 `Movies/H200`에 저장·재생하는 Kotlin 앱입니다.
+Android 앱이 실행 중일 때 H200/D230에 직접 연결해 녹화 목록을 조회하고, 영상을 휴대폰에 저장·재생하는 앱입니다. PC의 `172.25.6.11:8092` Web UI를 상시 실행할 필요가 없습니다.
 
 ## 현재 진행 상태
 
@@ -17,6 +17,12 @@
 - 화면 회전 시 Activity와 재생 상태 유지
 - YouTube 스타일 플레이어 오버레이 타임라인, 재생/일시정지, 볼륨, 재생 속도 설정, 기기 저장, 전체화면 버튼
 - 서버 오류와 연결 실패를 화면 상태로 표시
+- Chaquopy에 `pytapo`를 포함해 Android에서 H200 인증·카메라 선택·날짜별 목록을 직접 조회
+
+현재 2차 목표는 단계별로 진행 중입니다.
+
+- 2차 1단계 완료: H200 직접 연결 설정 화면과 날짜별 녹화 목록 조회 경로
+- 다음 단계: 직접 녹화 다운로드, MPEG-TS 수신, Android MP4 변환, 캐시·MediaStore 저장
 
 ## 재생과 기기 저장
 
@@ -36,7 +42,7 @@
 
 ## 개발환경 구성
 
-이 프로젝트의 Android 모듈은 JDK 17, Android SDK Platform 35, Android SDK Build-Tools 35, Android SDK Platform-Tools가 필요합니다. Gradle은 저장소에 포함된 `./gradlew` Wrapper를 사용하므로 별도 Gradle 설치는 필요하지 않습니다.
+이 프로젝트의 Android 모듈은 JDK 17, Android SDK Platform 35, Android SDK Build-Tools 35, Android SDK Platform-Tools, Python 3.13이 필요합니다. Python 3.13은 Android용 `pycryptodome` wheel과 호환되며 Chaquopy가 H200 통신 모듈을 APK에 포함할 때 사용합니다. Gradle은 저장소에 포함된 `./gradlew` Wrapper를 사용하므로 별도 Gradle 설치는 필요하지 않습니다.
 
 ### Ubuntu 패키지
 
@@ -49,6 +55,23 @@ sudo apt install -y openjdk-17-jdk wget unzip
 
 ```bash
 java -version
+```
+
+### Android용 Python 3.13
+
+Chaquopy가 `pytapo`의 암호화 의존성을 Android APK에 넣을 수 있도록 Python 3.13을 사용합니다. `uv`가 없다면 먼저 설치합니다.
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"
+uv python install 3.13
+python3.13 --version
+```
+
+이미 `uv`가 설치되어 있으면 다음만 실행해도 됩니다.
+
+```bash
+uv python install 3.13
 ```
 
 ### Android SDK Command-line Tools
@@ -129,47 +152,52 @@ android/build/outputs/apk/debug/android-debug.apk
 
 현재 모듈 설정은 `compileSdk 35`, `minSdk 29`, `targetSdk 35`, Java/Kotlin 17입니다.
 
-## 서버 준비
+## Android 앱에서 H200 직접 연결
 
-먼저 PC 또는 Termux에서 Web UI를 실행합니다.
+앱 상단 주소 입력란에 H200의 LAN IP만 입력합니다. `http://`나 포트 번호는 붙이지 않습니다.
 
-```bash
-.venv/bin/python h200_web.py --bind 0.0.0.0 --port 8092
+예:
+
+```text
+172.25.0.6
 ```
 
-앱의 서버 주소에는 Android 기기에서 접근 가능한 주소를 입력합니다.
+상단 ⚙ 버튼에서 다음 값을 입력합니다.
 
-- 같은 Wi-Fi: `http://PC_IP:8092`
-- Tailscale/WireGuard: 해당 VPN 주소와 포트
-- Termux에서 서버와 앱을 같은 휴대폰에서 실행: `http://127.0.0.1:8092`
+- Tapo 사용자 이름: 보통 `admin`
+- H200/카메라 계정 비밀번호: Tapo 앱에서 설정한 Camera Account 비밀번호
+- Tapo cloud 비밀번호: cloud 계정 비밀번호. H200 계정 비밀번호와 같으면 비워도 됩니다.
+- D230 `device_id`: 선택값. 비워두면 앱이 D230/doorbell 카메라를 우선 선택합니다.
 
-앱의 기본 주소는 개발 중인 로컬 환경의 `http://172.25.6.11:8092`입니다. 다른 네트워크에서는 화면에서 반드시 주소를 바꿔야 합니다. 서버가 HTTP이므로 앱은 cleartext 통신을 허용합니다.
+`저장하고 조회`를 누르면 앱이 H200에 직접 로그인하고 선택한 날짜의 녹화 목록을 가져옵니다. 현재 단계에서는 목록 조회까지만 연결되어 있으며, 목록 항목을 눌렀을 때의 다운로드·변환은 다음 단계에서 연결합니다.
 
-## Android 앱과 Web API
+앱은 설정값을 Android 앱 전용 내부 설정에 저장합니다. APK나 설정 백업을 다른 사람과 공유하지 마세요.
 
-앱은 다음 기존 Web API만 사용합니다.
+## 현재 직접 연결 경계
+
+현재 Android 앱은 PC Web API 대신 Chaquopy Python 브리지와 `pytapo`를 사용합니다.
 
 | 동작 | 요청 | 응답/용도 |
 | --- | --- | --- |
-| 목록 조회 | `GET /api/list?date=YYYY-MM-DD` | 날짜별 `clips`와 `playUrl` |
-| 개별 다운로드 시작 | `POST /api/download_clip` | `jobId` 반환 |
-| 작업 상태 조회 | `GET /api/job?id=JOB_ID` | `done`까지 대기 |
-| MP4 받기 | `GET /media/...` | HTTP Range를 지원하는 MP4 |
+| H200 로그인 | `pytapo.Tapo(host, user, password, cloud_password)` | H200 세션 생성 |
+| 카메라 선택 | H200 paired camera API | D230 `device_id` 또는 D230/doorbell 우선 선택 |
+| 날짜 조회 | `searchDateWithVideo` | 녹화가 존재하는 날짜 확인 |
+| 영상 목록 | `searchVideoWithUTC` | 시작 시각·종료 시각·재생 길이 반환 |
 
-앱은 H200 인증 정보를 직접 다루지 않습니다. 인증과 녹화 변환은 Web UI 서버가 담당합니다.
+직접 다운로드와 MP4 변환은 아직 이 표에 추가하지 않았습니다. 현재 Android APK는 실제 H200 장비에서 목록 조회를 확인하는 중간 체크포인트입니다.
 
 ## 다음 작업
 
-1. JDK 17과 Android SDK를 준비하고 `assembleDebug`로 APK 생성
-2. APK를 Android 기기에 설치해 서버 주소·날짜 조회 확인
-3. H200 녹화를 선택해 서버 다운로드, 휴대폰 저장, 재생 확인
-4. 기기 확인 후 중복 저장 방지와 백그라운드 수명주기를 보강
+1. JDK 17, Android SDK, Python 3.13을 준비하고 `assembleDebug`로 APK 생성
+2. APK를 Android 기기에 설치하고 H200 주소·계정을 입력해 직접 목록 조회 확인
+3. 직접 녹화 다운로드와 MPEG-TS 수신 연결
+4. Android MP4 변환, 캐시·MediaStore 저장, 플레이어 연결
 
 ## 작업 체크포인트
 
 ### 1차 목표 완료
 
-현재 1차 목표는 여기서 고정합니다.
+1차 목표는 `85aedcb` 커밋으로 고정해 보관했습니다.
 
 - Android 앱에서 서버 주소 입력, 날짜별 녹화 목록 조회
 - 앱 내부 캐시 기반 MP4 재생
@@ -185,5 +213,7 @@ PC의 `172.25.6.11:8092`에 의존하지 않고, 앱이 실행 중일 때 Androi
 - 앱 실행 중 녹화 다운로드와 MP4 변환
 - PC 서버 주소 입력과 HTTP API 의존성 제거
 - 다운로드 완료 후 앱 내부 캐시·MediaStore에 저장
+
+현재는 첫 번째 항목의 직접 목록 조회까지 구현했습니다. 실제 H200/D230에서 목록이 확인되면 다음 작업 단위로 다운로드 스트림과 MP4 변환을 진행합니다.
 
 실제 H200 연결 테스트 전에는 Web UI를 신뢰하는 LAN/VPN에만 노출하세요. Web UI 자체 인증은 없습니다.

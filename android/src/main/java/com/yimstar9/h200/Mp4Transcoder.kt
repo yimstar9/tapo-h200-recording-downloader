@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.content.Context
 import android.net.Uri
@@ -23,6 +24,10 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 
 class Mp4Transcoder(private val context: Context) {
+    private companion object {
+        private const val NATIVE_AUDIO_TIMEOUT_MS = 45_000L
+    }
+
     private data class EncodedSample(
         val data: ByteArray,
         val presentationTimeUs: Long,
@@ -110,12 +115,14 @@ class Mp4Transcoder(private val context: Context) {
             val payloadType = checkNotNull(audioPayloadType)
             Thread {
                 try {
+                    val deadlineMs = SystemClock.elapsedRealtime() + NATIVE_AUDIO_TIMEOUT_MS
                     muxWithNativeAac(
                         videoInput,
                         input,
                         payloadType,
                         audioSampleRate = readWavSampleRate(input),
                         output,
+                        deadlineMs,
                     )
                     Handler(Looper.getMainLooper()).post(onCompleted)
                 } catch (nativeError: Exception) {
@@ -152,11 +159,14 @@ class Mp4Transcoder(private val context: Context) {
         audioPayloadType: Int,
         audioSampleRate: Int,
         output: File,
+        deadlineMs: Long,
     ) {
+        checkNativeAudioDeadline(deadlineMs)
         val encodedAudio = encodeG711ToAac(
             audioInput,
             audioPayloadType,
             audioSampleRate,
+            deadlineMs,
         )
         check(encodedAudio.samples.isNotEmpty()) { "AAC 오디오 샘플이 없습니다" }
 
@@ -185,6 +195,7 @@ class Mp4Transcoder(private val context: Context) {
             var nextVideo = readVideoSample(extractor, videoBuffer)
             var audioIndex = 0
             while (nextVideo != null || audioIndex < encodedAudio.samples.size) {
+                checkNativeAudioDeadline(deadlineMs)
                 val nextAudio = encodedAudio.samples.getOrNull(audioIndex)
                 if (
                     nextAudio != null &&
@@ -195,6 +206,7 @@ class Mp4Transcoder(private val context: Context) {
                     audioIndex += 1
                 } else {
                     writeSample(checkNotNull(muxer), outputVideoTrack, checkNotNull(nextVideo))
+                    extractor.advance()
                     nextVideo = readVideoSample(extractor, videoBuffer)
                 }
             }
@@ -216,7 +228,9 @@ class Mp4Transcoder(private val context: Context) {
         input: File,
         payloadType: Int,
         sampleRate: Int,
+        deadlineMs: Long,
     ): EncodedAudio {
+        check(sampleRate > 0) { "잘못된 오디오 샘플레이트: $sampleRate" }
         val raw = input.readBytes()
         check(raw.isNotEmpty()) { "G.711 오디오 데이터가 없습니다" }
         val pcm = ByteArray(raw.size * 2)
@@ -244,19 +258,23 @@ class Mp4Transcoder(private val context: Context) {
         var inputOffset = 0
         var inputEosQueued = false
         var outputEos = false
+        var codecStarted = false
         val bufferInfo = MediaCodec.BufferInfo()
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
+            codecStarted = true
             while (!outputEos) {
+                checkNativeAudioDeadline(deadlineMs)
                 if (!inputEosQueued) {
-                    val inputIndex = codec.dequeueInputBuffer(10_000)
+                    val inputIndex = codec.dequeueInputBuffer(1_000)
                     if (inputIndex >= 0) {
                         val inputBuffer = checkNotNull(codec.getInputBuffer(inputIndex))
                         inputBuffer.clear()
                         if (inputOffset < pcm.size) {
                             var count = minOf(inputBuffer.remaining(), pcm.size - inputOffset)
                             count -= count % 2
+                            check(count > 0) { "AAC 입력 버퍼가 너무 작습니다" }
                             inputBuffer.put(pcm, inputOffset, count)
                             val ptsUs = (inputOffset / 2L) * 1_000_000L / sampleRate
                             codec.queueInputBuffer(inputIndex, 0, count, ptsUs, 0)
@@ -274,7 +292,7 @@ class Mp4Transcoder(private val context: Context) {
                     }
                 }
 
-                when (val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)) {
+                when (val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 1_000)) {
                     MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         outputFormat = codec.outputFormat
@@ -301,8 +319,11 @@ class Mp4Transcoder(private val context: Context) {
                 }
             }
         } finally {
-            codec.stop()
-            codec.release()
+            try {
+                if (codecStarted) codec.stop()
+            } finally {
+                codec.release()
+            }
         }
         return EncodedAudio(
             format = checkNotNull(outputFormat) { "AAC 출력 포맷을 받지 못했습니다" },
@@ -338,6 +359,12 @@ class Mp4Transcoder(private val context: Context) {
             set(0, sample.data.size, sample.presentationTimeUs, sample.flags)
         }
         muxer.writeSampleData(track, buffer, info)
+    }
+
+    private fun checkNativeAudioDeadline(deadlineMs: Long) {
+        check(SystemClock.elapsedRealtime() <= deadlineMs) {
+            "네이티브 오디오 변환 시간 초과 (${NATIVE_AUDIO_TIMEOUT_MS / 1000}초)"
+        }
     }
 
     /**

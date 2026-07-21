@@ -1,0 +1,642 @@
+package com.yimstar9.h200
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.DatePickerDialog
+import android.content.ContentValues
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class MainActivity : Activity() {
+    private val executor = Executors.newSingleThreadExecutor()
+    private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private lateinit var root: LinearLayout
+    private lateinit var endpoint: EditText
+    private lateinit var playerFrame: FrameLayout
+    private lateinit var dateButton: Button
+    private lateinit var status: TextView
+    private lateinit var clipsBox: LinearLayout
+    private lateinit var dateControls: LinearLayout
+    private lateinit var listTitle: TextView
+    private lateinit var clipsScroll: android.widget.ScrollView
+    private lateinit var statusScroll: android.widget.ScrollView
+    private lateinit var video: PlayerView
+    private lateinit var playerActions: LinearLayout
+    private lateinit var timeline: SeekBar
+    private lateinit var playPauseButton: Button
+    private lateinit var volumeButton: Button
+    private lateinit var settingsButton: Button
+    private lateinit var fullscreenButton: Button
+    private lateinit var downloadButton: ImageButton
+    private var selectedDate = dateFormat.format(Calendar.getInstance().time)
+    private var clips: List<Clip> = emptyList()
+    private var activeClip: Clip? = null
+    private var activeClient: ApiClient? = null
+    private var mediaPlayer: ExoPlayer? = null
+    private var busy = false
+    private var fullscreen = false
+    private val hidePlayerActions = Runnable {
+        if (::playerActions.isInitialized) playerActions.visibility = View.GONE
+    }
+    private val updateTimeline = object : Runnable {
+        override fun run() {
+            if (!::timeline.isInitialized) return
+            val player = mediaPlayer
+            if (player == null) {
+                timeline.max = 0
+                timeline.progress = 0
+                return
+            }
+            val duration = player.duration
+            if (duration > 0) {
+                val max = duration.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                timeline.max = max
+                timeline.progress = player.currentPosition.coerceIn(0, max.toLong()).toInt()
+            }
+            timeline.postDelayed(this, 500)
+        }
+    }
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        buildUi()
+        loadClips()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        root.requestApplyInsets()
+        root.requestLayout()
+        playerFrame.requestLayout()
+        video.requestLayout()
+    }
+
+    private fun buildUi() {
+        root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnApplyWindowInsetsListener { view, insets ->
+                val topInset = if (Build.VERSION.SDK_INT >= 30) {
+                    insets.getInsets(WindowInsets.Type.statusBars()).top
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetTop
+                }
+                val bottomInset = if (Build.VERSION.SDK_INT >= 30) {
+                    insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetBottom
+                }
+                view.setPadding(dp(8), dp(8) + topInset, dp(8), dp(8) + bottomInset)
+                insets
+            }
+        }
+        endpoint = EditText(this).apply {
+            setSingleLine(true)
+            setText(getPreferences(Context.MODE_PRIVATE).getString(
+                "endpoint",
+                "http://172.25.6.11:8092",
+            ))
+            hint = "서버 주소"
+        }
+        root.addView(endpoint, LinearLayout.LayoutParams(-1, dp(54)))
+
+        playerFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        video = PlayerView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            setUseController(false)
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setShutterBackgroundColor(Color.BLACK)
+            setOnClickListener { showPlayerActions() }
+        }
+        playerFrame.addView(video, FrameLayout.LayoutParams(-1, -1))
+
+        playerActions = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(190, 0, 0, 0))
+            setPadding(dp(4), 0, dp(4), dp(2))
+        }
+        timeline = SeekBar(this).apply {
+            max = 0
+            setPadding(dp(4), 0, dp(4), 0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) = Unit
+                override fun onStartTrackingTouch(seekBar: SeekBar) {
+                    playerActions.removeCallbacks(hidePlayerActions)
+                }
+                override fun onStopTrackingTouch(seekBar: SeekBar) {
+                    mediaPlayer?.seekTo(seekBar.progress.toLong())
+                    showPlayerActions()
+                }
+            })
+        }
+        playPauseButton = playerButton("▶") { togglePlayback() }
+        playPauseButton.textSize = 20f
+        volumeButton = playerButton("🔊") { toggleVolume() }
+        volumeButton.textSize = 18f
+        settingsButton = playerButton("⚙") { showSettings() }
+        settingsButton.textSize = 20f
+        fullscreenButton = playerButton("⛶") { toggleFullscreen() }
+        fullscreenButton.textSize = 22f
+        downloadButton = playerIconButton(R.drawable.ic_download, "기기에 저장") { downloadCurrentVideo() }
+        playerActions.addView(timeline, LinearLayout.LayoutParams(-1, dp(30)))
+        val controlRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        controlRow.addView(playPauseButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        controlRow.addView(volumeButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        controlRow.addView(
+            View(this),
+            LinearLayout.LayoutParams(0, dp(48), 1f),
+        )
+        controlRow.addView(settingsButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        controlRow.addView(downloadButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        controlRow.addView(fullscreenButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        playerActions.addView(controlRow, LinearLayout.LayoutParams(-1, dp(48)))
+        playerFrame.addView(
+            playerActions,
+            FrameLayout.LayoutParams(-1, dp(80)).apply { gravity = Gravity.BOTTOM },
+        )
+        playerActions.visibility = View.GONE
+        playerFrame.setOnClickListener { showPlayerActions() }
+        root.addView(playerFrame, LinearLayout.LayoutParams(-1, 0, 3f))
+
+        dateControls = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        dateButton = Button(this).apply { text = selectedDate; setOnClickListener { chooseDate() } }
+        dateControls.addView(dateButton, LinearLayout.LayoutParams(-1, dp(50)))
+        root.addView(dateControls, LinearLayout.LayoutParams(-1, dp(54)))
+
+        status = TextView(this).apply {
+            text = "준비 중"
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        statusScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(status, FrameLayout.LayoutParams(-1, -2))
+        }
+        root.addView(statusScroll, LinearLayout.LayoutParams(-1, dp(68)))
+
+        listTitle = TextView(this).apply {
+            text = "영상 목록"
+            textSize = 16f
+            setPadding(dp(4), 0, dp(4), dp(4))
+        }
+        root.addView(listTitle, LinearLayout.LayoutParams(-1, dp(30)))
+
+        clipsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        clipsScroll = android.widget.ScrollView(this).apply {
+            addView(clipsBox)
+            isFillViewport = true
+        }
+        root.addView(clipsScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        downloadButton.isEnabled = false
+        setContentView(root)
+        root.requestApplyInsets()
+    }
+
+    private fun playerButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(2), 0, dp(2), 0)
+            setMinimumHeight(0)
+            setMinimumWidth(0)
+            setOnClickListener { onClick() }
+        }
+
+    private fun playerIconButton(icon: Int, description: String, onClick: () -> Unit): ImageButton =
+        ImageButton(this).apply {
+            setImageResource(icon)
+            contentDescription = description
+            setColorFilter(Color.WHITE)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setMinimumHeight(0)
+            setMinimumWidth(0)
+            setOnClickListener { onClick() }
+        }
+
+    private fun showPlayerActions() {
+        if (!::playerActions.isInitialized) return
+        playerActions.visibility = View.VISIBLE
+        playerActions.removeCallbacks(hidePlayerActions)
+        playerActions.postDelayed(hidePlayerActions, 3_000)
+    }
+
+    private fun chooseDate() {
+        val parsed = Calendar.getInstance().apply {
+            time = dateFormat.parse(selectedDate) ?: time
+        }
+        DatePickerDialog(this, { _, year, month, day ->
+            selectedDate = "%04d-%02d-%02d".format(Locale.US, year, month + 1, day)
+            dateButton.text = selectedDate
+            loadClips()
+        }, parsed.get(Calendar.YEAR), parsed.get(Calendar.MONTH), parsed.get(Calendar.DAY_OF_MONTH)).show()
+    }
+
+    private fun loadClips() {
+        if (busy) return
+        val baseUrl = try {
+            validatedEndpoint()
+        } catch (error: IllegalArgumentException) {
+            showError(error)
+            return
+        }
+        activeClip = null
+        activeClient = null
+        releasePlayer()
+        downloadButton.isEnabled = false
+        saveEndpoint()
+        setBusy(true, "목록 조회 중")
+        executor.execute {
+            try {
+                val result = ApiClient(baseUrl).list(selectedDate)
+                runOnUiThread {
+                    clips = result
+                    renderClips()
+                    setBusy(false, "${result.size}개 녹화")
+                }
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    private fun renderClips() {
+        clipsBox.removeAllViews()
+        listTitle.text = "영상 목록 (${clips.size}개)"
+        if (clips.isEmpty()) {
+            clipsBox.addView(TextView(this).apply { text = "녹화 영상이 없습니다"; setPadding(0, dp(12), 0, dp(12)) })
+            return
+        }
+        clips.forEachIndexed { index, clip ->
+            val button = Button(this).apply {
+                text = "${clip.localTime} · ${clip.duration}초${if (clip.downloadedOnServer) " · 서버 저장됨" else ""}"
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setOnClickListener { prepareAndPlay(index) }
+            }
+            clipsBox.addView(button, LinearLayout.LayoutParams(-1, dp(54)))
+        }
+    }
+
+    private fun prepareAndPlay(index: Int) {
+        if (busy) return
+        val clip = clips.getOrNull(index) ?: return
+        val baseUrl = try {
+            validatedEndpoint()
+        } catch (error: IllegalArgumentException) {
+            showError(error)
+            return
+        }
+        saveEndpoint()
+        setBusy(true, "영상 준비 중")
+        executor.execute {
+            try {
+                val client = ApiClient(baseUrl)
+                if (!clip.downloadedOnServer) {
+                    val jobId = client.startClipDownload(clip, selectedDate)
+                    client.waitForJob(jobId) { message ->
+                        runOnUiThread {
+                            status.text = "서버 준비 중\n${shortFilename(clip.filename)}\n$message"
+                        }
+                    }
+                }
+                val cached = cacheVideo(client, clip)
+                runOnUiThread {
+                    activeClip = clip
+                    activeClient = client
+                    startCachedPlayback(cached)
+                    video.requestFocus()
+                    showPlayerActions()
+                }
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    private fun downloadCurrentVideo() {
+        if (busy) return
+        val clip = activeClip
+        val client = activeClient
+        if (clip == null || client == null) {
+            status.text = "먼저 영상을 선택하세요"
+            return
+        }
+        setBusy(true, "기기에 저장 중")
+        executor.execute {
+            try {
+                saveVideo(client, clip)
+                runOnUiThread {
+                    downloadButton.contentDescription = "저장됨"
+                    setBusy(false, "기기에 저장됨: ${clip.localTime}")
+                }
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    private fun togglePlayback() {
+        val player = mediaPlayer ?: return
+        if (player.isPlaying) {
+            player.pause()
+            playPauseButton.text = "▶"
+        } else {
+            player.play()
+            playPauseButton.text = "⏸"
+        }
+        showPlayerActions()
+    }
+
+    private fun toggleVolume() {
+        val player = mediaPlayer ?: return
+        if (player.volume > 0f) {
+            player.volume = 0f
+            volumeButton.text = "🔇"
+        } else {
+            player.volume = 1f
+            volumeButton.text = "🔊"
+        }
+        showPlayerActions()
+    }
+
+    private fun showSettings() {
+        val player = mediaPlayer ?: return
+        val labels = arrayOf("0.5배속", "1.0배속", "1.5배속", "2.0배속")
+        val speeds = floatArrayOf(0.5f, 1.0f, 1.5f, 2.0f)
+        AlertDialog.Builder(this)
+            .setTitle("재생 속도")
+            .setItems(labels) { _, which ->
+                player.setPlaybackSpeed(speeds[which])
+                showPlayerActions()
+            }
+            .show()
+    }
+
+    private fun startCachedPlayback(file: File) {
+        releasePlayer()
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+        mediaPlayer = ExoPlayer.Builder(this, renderersFactory).build().also { player ->
+            video.player = player
+            volumeButton.text = "🔊"
+            player.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    when (playbackState) {
+                        Player.STATE_READY -> {
+                            playPauseButton.text = "⏸"
+                            setBusy(false, "재생 중: ${activeClip?.localTime ?: ""}")
+                        }
+                        Player.STATE_ENDED -> playPauseButton.text = "▶"
+                    }
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    playPauseButton.text = if (isPlaying) "⏸" else "▶"
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    file.delete()
+                    releasePlayer()
+                    setBusy(false, "영상 재생 실패: ${error.errorCodeName}")
+                }
+            })
+            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            player.prepare()
+            player.playWhenReady = true
+        }
+        timeline.removeCallbacks(updateTimeline)
+        timeline.post(updateTimeline)
+    }
+
+    private fun releasePlayer() {
+        if (::timeline.isInitialized) {
+            timeline.removeCallbacks(updateTimeline)
+            timeline.max = 0
+            timeline.progress = 0
+        }
+        video.player = null
+        mediaPlayer?.release()
+        mediaPlayer = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun toggleFullscreen() {
+        fullscreen = !fullscreen
+        val visibility = if (fullscreen) View.GONE else View.VISIBLE
+        endpoint.visibility = visibility
+        dateControls.visibility = visibility
+        statusScroll.visibility = visibility
+        listTitle.visibility = visibility
+        clipsScroll.visibility = visibility
+
+        (playerFrame.layoutParams as LinearLayout.LayoutParams).apply {
+            height = 0
+            weight = if (fullscreen) 1f else 3f
+        }.also { playerFrame.layoutParams = it }
+
+        window.decorView.systemUiVisibility = if (fullscreen) {
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        } else {
+            View.SYSTEM_UI_FLAG_VISIBLE
+        }
+        fullscreenButton.text = "⛶"
+    }
+
+    private fun cacheVideo(client: ApiClient, clip: Clip): File {
+        val cacheFile = File(cacheDir, "h200-${clip.startTime}-${clip.endTime}.mp4")
+        if (cacheFile.exists() && cacheFile.length() > 0) return cacheFile
+
+        val temporary = File(cacheDir, "${cacheFile.name}.download")
+        if (temporary.exists()) temporary.delete()
+        var lastReportedBytes = 0L
+        try {
+            FileOutputStream(temporary).use { output ->
+                client.download(clip.playUrl, output) { downloaded, total ->
+                    if (downloaded == total || downloaded - lastReportedBytes >= 512 * 1024) {
+                        lastReportedBytes = downloaded
+                        val message = formatDownloadStatus(
+                            "재생 준비 중",
+                            clip.filename,
+                            downloaded,
+                            total,
+                        )
+                        runOnUiThread { status.text = message }
+                    }
+                }
+            }
+            if (!temporary.renameTo(cacheFile)) {
+                temporary.copyTo(cacheFile, overwrite = true)
+                temporary.delete()
+            }
+            return cacheFile
+        } catch (error: Exception) {
+            temporary.delete()
+            throw error
+        }
+    }
+
+    private fun saveVideo(client: ApiClient, clip: Clip): Uri {
+        val safeName = clip.filename.substringAfterLast('/').ifBlank { "h200-${clip.startTime}.mp4" }
+        var lastReportedBytes = 0L
+        val progress: (Long, Long) -> Unit = { downloaded, total ->
+            if (downloaded == total || downloaded - lastReportedBytes >= 512 * 1024) {
+                lastReportedBytes = downloaded
+                val message = formatDownloadStatus(
+                    "휴대폰에 저장 중",
+                    safeName,
+                    downloaded,
+                    total,
+                )
+                runOnUiThread { status.text = message }
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, safeName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/H200")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("휴대폰 저장 공간을 열 수 없습니다")
+            try {
+                contentResolver.openOutputStream(uri)?.use { output ->
+                    client.download(clip.playUrl, output, progress)
+                }
+                    ?: error("영상 파일을 열 수 없습니다")
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                return uri
+            } catch (error: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw error
+            }
+        }
+        val file = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), safeName)
+        FileOutputStream(file).use { output -> client.download(clip.playUrl, output, progress) }
+        return Uri.fromFile(file)
+    }
+
+    private fun endpointValue(): String = endpoint.text.toString().trim().trimEnd('/')
+
+    private fun validatedEndpoint(): String {
+        val value = endpointValue()
+        require(value.isNotBlank()) { "서버 주소를 입력하세요" }
+        require(value.startsWith("http://") || value.startsWith("https://")) {
+            "서버 주소는 http:// 또는 https://로 시작해야 합니다"
+        }
+        return value
+    }
+
+    private fun formatBytes(value: Long): String =
+        "%.1f MB".format(Locale.US, value / (1024.0 * 1024.0))
+
+    private fun shortFilename(value: String): String {
+        val name = value.substringAfterLast('/').ifBlank { "recording.mp4" }
+        return if (name.length <= 28) name else "${name.take(25)}..."
+    }
+
+    private fun formatDownloadStatus(
+        title: String,
+        filename: String,
+        downloaded: Long,
+        total: Long,
+    ): String {
+        val progress = if (total > 0) {
+            val percent = (downloaded.toDouble() / total * 100).toInt().coerceIn(0, 100)
+            "$percent% · ${formatBytes(downloaded)} / ${formatBytes(total)}"
+        } else {
+            formatBytes(downloaded)
+        }
+        return "$title\n${shortFilename(filename)}\n$progress"
+    }
+
+    private fun saveEndpoint() {
+        getPreferences(Context.MODE_PRIVATE).edit().putString("endpoint", endpointValue()).apply()
+    }
+
+    private fun setBusy(value: Boolean, message: String) {
+        busy = value
+        status.text = message
+        endpoint.isEnabled = !value
+        dateButton.isEnabled = !value
+        val playerReady = !value && activeClip != null && mediaPlayer != null
+        playPauseButton.isEnabled = playerReady
+        volumeButton.isEnabled = playerReady
+        settingsButton.isEnabled = playerReady
+        fullscreenButton.isEnabled = playerReady
+        downloadButton.isEnabled = playerReady
+        timeline.isEnabled = playerReady
+    }
+
+    private fun showError(error: Exception) {
+        runOnUiThread {
+            setBusy(false, "오류: ${error.message ?: "알 수 없는 오류"}")
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (fullscreen) {
+            toggleFullscreen()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    override fun onDestroy() {
+        releasePlayer()
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+}

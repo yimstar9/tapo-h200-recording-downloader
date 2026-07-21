@@ -32,3 +32,9 @@ h200_recordings_mp4/
 
 # OS/editor noise
 .DS_Store
+
+# Android/Gradle build output
+.gradle/
+build/
+android/build/
+local.properties

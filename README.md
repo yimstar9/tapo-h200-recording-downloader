@@ -213,6 +213,10 @@ Web UI는 저장된 MP4 재생, 누락된 클립 다운로드, 현재 접속한 
 
 주의: Web UI에는 자체 인증이 없습니다. 신뢰하는 LAN/VPN에서만 바인딩하고 공용 인터넷에 직접 노출하지 마세요.
 
+### Android APK
+
+Android APK 개발환경과 사용 방법은 [android/README.md](android/README.md)에 정리했습니다.
+
 ### Android / Termux에서 실행
 
 갤럭시에서는 Termux에 Ubuntu를 추가로 설치하지 않고 Python을 직접 실행하는 구성을 권장합니다. Termux 홈 디렉터리에 저장소를 받은 뒤 환경을 준비합니다.

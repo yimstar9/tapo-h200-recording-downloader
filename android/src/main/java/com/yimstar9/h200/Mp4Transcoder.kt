@@ -112,14 +112,12 @@ class Mp4Transcoder(private val context: Context) {
 
         if (hasAudio) {
             val input = checkNotNull(audioInput)
-            val payloadType = checkNotNull(audioPayloadType)
             Thread {
                 try {
                     val deadlineMs = SystemClock.elapsedRealtime() + NATIVE_AUDIO_TIMEOUT_MS
                     muxWithNativeAac(
                         videoInput,
                         input,
-                        payloadType,
                         audioSampleRate = readWavSampleRate(input),
                         output,
                         deadlineMs,
@@ -156,15 +154,13 @@ class Mp4Transcoder(private val context: Context) {
     private fun muxWithNativeAac(
         videoInput: File,
         audioInput: File,
-        audioPayloadType: Int,
         audioSampleRate: Int,
         output: File,
         deadlineMs: Long,
     ) {
         checkNativeAudioDeadline(deadlineMs)
-        val encodedAudio = encodeG711ToAac(
+        val encodedAudio = encodeWavPcmToAac(
             audioInput,
-            audioPayloadType,
             audioSampleRate,
             deadlineMs,
         )
@@ -224,21 +220,19 @@ class Mp4Transcoder(private val context: Context) {
         }
     }
 
-    private fun encodeG711ToAac(
+    private fun encodeWavPcmToAac(
         input: File,
-        payloadType: Int,
         sampleRate: Int,
         deadlineMs: Long,
     ): EncodedAudio {
         check(sampleRate > 0) { "잘못된 오디오 샘플레이트: $sampleRate" }
-        val raw = input.readBytes()
-        check(raw.isNotEmpty()) { "G.711 오디오 데이터가 없습니다" }
-        val pcm = ByteArray(raw.size * 2)
-        for (index in raw.indices) {
-            val sample = decodeSample(raw[index].toInt(), payloadType)
-            pcm[index * 2] = (sample and 0xff).toByte()
-            pcm[index * 2 + 1] = ((sample shr 8) and 0xff).toByte()
-        }
+        val pcm = readWavPcm(input)
+        check(pcm.isNotEmpty()) { "WAV PCM 오디오 데이터가 없습니다" }
+        check(pcm.size % 2 == 0) { "WAV PCM 데이터가 16비트 정렬이 아닙니다" }
+        val pcmBytes = pcm.size
+        val rawSampleCount = pcmBytes / 2
+
+        checkNativeAudioDeadline(deadlineMs)
 
         val format = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_AAC,
@@ -284,7 +278,7 @@ class Mp4Transcoder(private val context: Context) {
                                 inputIndex,
                                 0,
                                 0,
-                                (raw.size * 1_000_000L) / sampleRate,
+                                (rawSampleCount * 1_000_000L) / sampleRate,
                                 MediaCodec.BUFFER_FLAG_END_OF_STREAM,
                             )
                             inputEosQueued = true
@@ -329,6 +323,20 @@ class Mp4Transcoder(private val context: Context) {
             format = checkNotNull(outputFormat) { "AAC 출력 포맷을 받지 못했습니다" },
             samples = samples,
         )
+    }
+
+    private fun readWavPcm(input: File): ByteArray {
+        input.inputStream().use { stream ->
+            val header = ByteArray(44)
+            check(stream.read(header) == header.size) { "WAV 헤더를 읽지 못했습니다" }
+            check(header.copyOfRange(0, 4).contentEquals("RIFF".toByteArray(Charsets.US_ASCII))) {
+                "WAV RIFF 헤더가 아닙니다"
+            }
+            check(header.copyOfRange(8, 12).contentEquals("WAVE".toByteArray(Charsets.US_ASCII))) {
+                "WAV WAVE 헤더가 아닙니다"
+            }
+            return stream.readBytes()
+        }
     }
 
     private fun readVideoSample(
@@ -465,9 +473,6 @@ class Mp4Transcoder(private val context: Context) {
             stream.write(pcmBytes)
         }
     }
-
-    private fun decodeSample(value: Int, payloadType: Int): Int =
-        if (payloadType == 0) decodePcmu(value) else decodePcma(value)
 
     private fun decodePcma(value: Int): Int {
         val sample = (value and 0xFF) xor 0x55

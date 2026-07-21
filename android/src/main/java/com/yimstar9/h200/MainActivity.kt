@@ -40,7 +40,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     companion object {
-        private const val CACHE_FORMAT_VERSION = "audio2"
+        private const val CACHE_FORMAT_VERSION = "audio3"
         private const val H200_HOST_KEY = "h200_host"
         private const val H200_USER_KEY = "h200_user"
         private const val H200_PASSWORD_KEY = "h200_password"

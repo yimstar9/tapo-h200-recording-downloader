@@ -21,12 +21,16 @@ Android 앱이 실행 중일 때 H200/D230에 직접 연결해 녹화 목록을 
 - Chaquopy에 `pytapo`를 포함해 Android에서 H200 인증·카메라 선택·날짜별 목록을 직접 조회
 - Python·Kotlin 직접 연결 경계를 분리해 H200 통신과 Android 미디어 처리를 앱 안에서 수행
 - Android 호출 중 이미 실행 중인 asyncio 이벤트 루프와 충돌하지 않도록 다운로드 루프를 분리
+- 설정 창에서 H200 계정·cloud 비밀번호 연결 확인
+- 주소를 비워둔 상태에서 같은 LAN의 H200 후보 자동 검색
+- H200 paired camera 목록에서 D230/doorbell과 `device_id` 자동 선택·저장
 
 현재 2차 목표는 단계별로 진행 중입니다.
 
 - 2차 1단계 완료: H200 직접 연결 설정 화면과 날짜별 녹화 목록 조회 경로
 - 2차 2단계 구현: 직접 MPEG-TS/G.711 수신과 Android MP4 변환 경로
-- 남은 검증: 실제 H200/D230 및 Android 기기에서 다운로드·오디오·재생 확인
+- 2차 3단계 구현: 연결 확인, LAN H200 검색, D230 `device_id` 자동 선택
+- 남은 검증: 실제 H200/D230 및 Android 기기에서 다운로드·오디오·재생·자동 검색 확인
 
 ## 재생과 기기 저장
 
@@ -173,6 +177,8 @@ adb logcat -s H200
 172.25.0.6
 ```
 
+주소를 모르면 비워둔 뒤 상단 `찾기` 버튼을 누르세요. 앱이 현재 연결된 네트워크의 로컬 IPv4 대역에서 H200 control/media 포트 후보를 찾고, 입력된 계정으로 인증되는 H200을 자동 선택합니다. Android 기기와 H200이 같은 LAN/VLAN에 있어야 하며 게스트 Wi-Fi의 기기 간 통신 차단이 없어야 합니다.
+
 상단 ⚙ 버튼에서 다음 값을 입력합니다.
 
 - Tapo 사용자 이름: 보통 `admin`
@@ -181,6 +187,8 @@ adb logcat -s H200
 - D230 `device_id`: 선택값. 비워두면 앱이 D230/doorbell 카메라를 우선 선택합니다.
 
 `저장하고 조회`를 누르면 앱이 H200에 직접 로그인하고 선택한 날짜의 녹화 목록을 가져옵니다. 목록 항목을 누르면 H200 media stream을 받아 MP4로 변환한 뒤 재생합니다.
+
+비밀번호와 네트워크 연결만 먼저 확인하려면 설정 창에서 `연결 확인`을 누르세요. 성공하면 paired camera 목록을 읽어 D230/doorbell 카메라를 선택하고, H200 주소와 `device_id`를 앱 내부 설정에 저장합니다.
 
 앱은 설정값을 Android 앱 전용 내부 설정에 저장합니다. APK나 설정 백업을 다른 사람과 공유하지 마세요.
 
@@ -191,6 +199,7 @@ adb logcat -s H200
 | 동작 | 요청 | 응답/용도 |
 | --- | --- | --- |
 | H200 로그인 | `pytapo.Tapo(host, user, password, cloud_password)` | H200 세션 생성 |
+| 연결 확인·카메라 자동 선택 | H200 paired camera API | 인증 성공 여부, 카메라 수, 선택된 D230 `device_id` 반환 |
 | 카메라 선택 | H200 paired camera API | D230 `device_id` 또는 D230/doorbell 우선 선택 |
 | 날짜 조회 | `searchDateWithVideo` | 녹화가 존재하는 날짜 확인 |
 | 영상 목록 | `searchVideoWithUTC` | 시작 시각·종료 시각·재생 길이 반환 |

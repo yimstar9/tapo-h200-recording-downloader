@@ -220,6 +220,43 @@ def _pick_camera(cameras, device_id):
     return cameras[0]
 
 
+def _camera_info(camera):
+    return {
+        "deviceId": camera.get("device_id") or "",
+        "alias": camera.get("alias") or "",
+        "model": camera.get("device_model") or "",
+        "mac": camera.get("mac") or "",
+    }
+
+
+def connection_info(host, user, password, cloud_password, device_id=""):
+    """Authenticate with H200 and resolve the paired camera automatically."""
+    hub = Tapo(host, user, password, cloud_password)
+    cameras = _paired_cameras(hub)
+    if not cameras:
+        raise RuntimeError("H200에서 연결된 카메라를 찾지 못했습니다.")
+
+    camera = _pick_camera(cameras, device_id)
+    camera_client = Tapo(
+        host,
+        user,
+        password,
+        cloud_password,
+        childID=camera["device_id"],
+    )
+    camera_client.getUserID()
+    return json.dumps(
+        {
+            "host": host,
+            "deviceId": camera.get("device_id") or "",
+            "alias": camera.get("alias") or "",
+            "model": camera.get("device_model") or "",
+            "cameras": [_camera_info(item) for item in cameras],
+        },
+        ensure_ascii=False,
+    )
+
+
 def _utc_range(date):
     start = datetime.strptime(date.replace("-", ""), "%Y%m%d")
     start = start.astimezone()

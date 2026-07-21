@@ -49,6 +49,7 @@ class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private lateinit var root: LinearLayout
+    private lateinit var h200Header: LinearLayout
     private lateinit var h200Host: EditText
     private lateinit var h200SettingsButton: Button
     private lateinit var playerFrame: FrameLayout
@@ -165,7 +166,7 @@ class MainActivity : Activity() {
             contentDescription = "H200 연결 설정"
             setOnClickListener { showH200Settings() }
         }
-        val h200Header = LinearLayout(this).apply {
+        h200Header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(h200Host, LinearLayout.LayoutParams(0, dp(54), 1f))
             addView(h200SettingsButton, LinearLayout.LayoutParams(dp(58), dp(54)))
@@ -568,8 +569,7 @@ class MainActivity : Activity() {
     private fun toggleFullscreen() {
         fullscreen = !fullscreen
         val visibility = if (fullscreen) View.GONE else View.VISIBLE
-        h200Host.visibility = visibility
-        h200SettingsButton.visibility = visibility
+        h200Header.visibility = visibility
         dateControls.visibility = visibility
         statusScroll.visibility = visibility
         listTitle.visibility = visibility

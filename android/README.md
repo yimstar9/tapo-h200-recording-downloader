@@ -154,6 +154,12 @@ android/build/outputs/apk/debug/android-debug.apk
 ./gradlew :android:installDebug
 ```
 
+직접 연결이나 MP4 변환에 실패하면 다음 명령으로 앱 오류 로그를 확인합니다.
+
+```bash
+adb logcat -s H200
+```
+
 현재 모듈 설정은 `compileSdk 35`, `minSdk 29`, `targetSdk 35`, Java/Kotlin 17입니다.
 
 ## Android 앱에서 H200 직접 연결

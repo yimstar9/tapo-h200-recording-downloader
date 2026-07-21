@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.text.InputType
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -750,6 +751,7 @@ class MainActivity : Activity() {
     }
 
     private fun showError(error: Exception) {
+        Log.e("H200", "direct operation failed", error)
         runOnUiThread {
             setBusy(false, "오류: ${error.message ?: "알 수 없는 오류"}")
         }

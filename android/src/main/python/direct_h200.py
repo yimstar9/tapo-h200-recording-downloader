@@ -306,7 +306,7 @@ def _audio_sample_rate(camera):
             return int(value) * 1000
     except Exception:
         pass
-    return 8000
+    return None
 
 
 async def _download_ts_once(camera, start_time, end_time, video_path, audio_path):
@@ -359,6 +359,8 @@ async def _download_ts_once(camera, start_time, end_time, video_path, audio_path
                         audio_bytes += len(response.audioPayload)
                     if response.audioPayloadType is not None:
                         audio_payload_type = int(response.audioPayloadType)
+                        if sample_rate is None:
+                            sample_rate = 16000 if audio_payload_type == 0 else 8000
                     continue
 
                 if response.mimetype == "application/json":
@@ -379,7 +381,7 @@ async def _download_ts_once(camera, start_time, end_time, video_path, audio_path
         "videoBytes": video_bytes,
         "audioBytes": audio_bytes,
         "audioPayloadType": audio_payload_type,
-        "audioSampleRate": sample_rate,
+        "audioSampleRate": sample_rate or 8000,
         "finished": finished,
     }
 

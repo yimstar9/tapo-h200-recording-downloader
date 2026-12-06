@@ -23,7 +23,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Restore debug keystore
         if: env.DEBUG_KEYSTORE_B64 != ''
-        run: mkdir -p ~/.android && echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+        run: |
+          echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/debug.keystore"
+          echo "DEBUG_KEYSTORE=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
+          keytool -list -v -keystore "$RUNNER_TEMP/debug.keystore" -storepass android | grep -m1 SHA256
       - run: ./gradlew :android:assembleDebug
       - uses: actions/upload-artifact@v4
         with:

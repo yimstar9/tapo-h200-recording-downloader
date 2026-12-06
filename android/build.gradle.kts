@@ -28,6 +28,13 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // CI: sign with the same debug key as the installed app so builds install as updates.
+            System.getenv("DEBUG_KEYSTORE")?.let { storeFile = file(it) }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false

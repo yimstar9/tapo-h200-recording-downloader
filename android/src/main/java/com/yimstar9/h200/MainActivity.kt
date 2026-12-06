@@ -731,7 +731,7 @@ class MainActivity : Activity() {
         val preferences = getPreferences(Context.MODE_PRIVATE)
         val host = EditText(this).apply {
             setSingleLine(true)
-            hint = "H200 주소 (예: 172.25.0.6 또는 Tailscale 주소)"
+            hint = "H200 주소 (예: 192.168.0.10 또는 Tailscale 주소)"
             setText(preferences.getString(H200_HOST_KEY, ""))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
